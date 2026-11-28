@@ -60,10 +60,18 @@ def _select(message, choices, default=None, back=False):
 
 def choose_mode(db_path, default=None, back=False):
     """Online Wiktionary or the offline database. Returns "online" or "offline"."""
-    offline = questionary.Choice(
-        "Offline  look words up in your local database", value="offline")
-    if not os.path.exists(db_path):
-        offline.disabled = f"{db_path} not found, build it with offline.py"
+    label = "Offline  look words up in your local database"
+    disabled = None
+    if os.path.exists(db_path):
+        import offline as offline_db
+        try:
+            names = [offline_db.language_name(c) for c in offline_db.languages(db_path)]
+            label = f"Offline  local database: {', '.join(names)} (other languages online)"
+        except Exception:  # e.g. a damaged file: let chat.py report it if it's chosen
+            pass
+    else:
+        disabled = "no languages downloaded yet: use /download es in the chat"
+    offline = questionary.Choice(label, value="offline", disabled=disabled)
     choices = [questionary.Choice("Online   look words up on en.wiktionary.org", value="online"),
                offline]
     return _select("Mode", choices, default, back)
@@ -161,7 +169,7 @@ def welcome(provider, model, mode, note=None):
     if note:
         details.append(f"\n{note}", style="#808080")
     hints = Text("Ask for words, e.g. \"20 French kitchen words\".\n"
-                 "/save deck.apkg to save · quit to exit",
+                 "/help for commands · /save deck.apkg to save · quit to exit",
                  style="#808080", justify="center")
     console.print()
     console.print(Align.center(Group(Align.center(card), Text(), title, details, Text(), hints)))

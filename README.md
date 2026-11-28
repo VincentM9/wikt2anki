@@ -18,6 +18,8 @@ python run.py -m unittest discover tests
 
 On Linux and macOS, use `python3` if `python` isn't found. If `requirements.txt` changes, `run.py` reinstalls the packages automatically. If creating the environment fails on Debian, Ubuntu or Mint, run `sudo apt install python3-venv` first.
 
+To update wikt2anki itself, type `/update app` in the chat or run `python offline.py update app`. If you cloned it with git, this downloads the latest version from GitHub. It never overwrites files you've edited: it stops and tells you instead. Restart the app afterwards.
+
 Or install by hand:
 
 ```sh
@@ -203,26 +205,63 @@ Other things you can ask for:
 - **A topic or level:** for example, "30 GRE words about arguing".
 - **Changes to the list:** ask the AI to list what's in the deck so far, or to remove words.
 
-The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the script from. To save directly without an API call (including if your key stops working), type `/save words.apkg` or `/save words.tsv`. Each message sent to the AI costs a small amount of API usage. To leave, type `quit`. If you quit with unsaved changes, the script tells you.
+The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the script from. Each message sent to the AI costs a small amount of API usage (or one of your free daily requests on OpenRouter). To leave, type `quit`. If you quit with unsaved changes, the script tells you.
+
+### Commands
+
+You can also change the deck yourself with commands. They don't use the AI, so they're instant, free, and keep working if your key stops working. Type `/help` to see them:
+
+| Command | What it does |
+|---|---|
+| `/add es: hola, gracias, buenos días` | Look up words and add them. The prefix (`es:`, `fr:`, ...) picks the language; without one, `/add` uses the language of the last lookup. |
+| `/add words.txt` | Add every word in a text file, one per line, like `make_deck.py -f`. This is the way to add hundreds of words: asking the AI for that many in one message works badly. |
+| `/remove gracias` | Remove words (`/remove es: hola` if the word is in the deck in more than one language). |
+| `/list` | Show the words in the deck. |
+| `/save words.apkg` | Save the deck as an Anki package, or as `.tsv`. |
+| `/languages`, `/download es`, `/update` | Manage the languages for offline lookups (see [Offline mode](#offline-mode)). |
+| `/update app` | Update wikt2anki from GitHub. |
+
+Separate words with commas. Spaces work too when there are no phrases (`/add perro gato`). The AI is told about changes you make with commands the next time you send it a message.
 
 ## Offline mode
 
 You can look words up without internet access, using a copy of Wiktionary from [kaikki.org](https://kaikki.org/). Kaikki publishes Wiktionary already converted to JSON.
 
-**1. Download the data.** Choose one of these English Wiktionary extracts (the definitions are in English):
+Each language comes from English Wiktionary, so the definitions are always in English. For example, Spanish gives you the Spanish words with their English definitions.
 
-- **One language:** download the compressed [English vocabulary](https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz) or [French vocabulary](https://kaikki.org/dictionary/French/kaikki.org-dictionary-French.jsonl.gz) file. Kaikki marks these single-language exports as deprecated; if unavailable, use the all-language extract below.
-- **Every language:** download `raw-wiktextract-data.jsonl.gz` (about 3 GB) from the [raw data page](https://kaikki.org/dictionary/rawdata.html).
+**1. Download the languages you want.** In the chat, or from the command line:
 
-**2. Build the lookup database.** You only do this once:
+```sh
+/download es                          # in the chat; also /download Spanish, /download Galician
+python offline.py download es fr      # from the command line
+```
+
+This downloads the language's file from kaikki.org with a progress bar and adds it to `wiktionary.db`. Spanish is about 100 MB and takes under a minute; English is about 530 MB. The downloaded file is deleted afterwards, because the database holds the data. Downloading a language you already have does nothing, so you can't fetch the same data twice by accident.
+
+**2. Check for updates now and then.** kaikki.org refreshes its data regularly. The `dumps` table in the database remembers the date of the data you installed, so the app can compare it with kaikki.org's without downloading anything:
+
+```sh
+/languages                            # table of your languages: ✓ up to date or ↑ update available
+/update                               # update every language that has newer data
+/update es fr                         # update only these
+```
+
+The same commands work as `python offline.py languages` and `python offline.py update`. If an update fails or you cancel it with Ctrl+C, the language keeps its old data.
+
+Languages you built before dates were recorded show "date unknown" until you update them. If their kaikki file is still in the folder and matches the current one on kaikki.org, the date is filled in automatically.
+
+<details>
+<summary>Building from a file yourself</summary>
+
+You can also download a file from kaikki.org yourself and build it, for example the all-language extract `raw-wiktextract-data.jsonl.gz` (about 3 GB) from the [raw data page](https://kaikki.org/dictionary/rawdata.html):
 
 ```sh
 python offline.py build raw-wiktextract-data.jsonl.gz --lang fr --lang en
 ```
 
-For a single-language file, specify only its language, e.g. `python offline.py build kaikki.org-dictionary-French.jsonl.gz --lang fr`. A filtered rebuild replaces the requested languages only. If any requested language has no usable entries or the input cannot be read completely, the rebuild fails and the previous entries are kept.
+A filtered rebuild replaces the requested languages only. If any requested language has no usable entries or the input can't be read completely, the rebuild fails and the previous entries are kept. Without `--lang`, the file replaces the entire database. Languages built this way have no recorded date.
 
-This writes `wiktionary.db`. To add a language later, run the build again with only that `--lang`. Without `--lang`, the download replaces the entire database. Reading the 3 GB all-language extract takes several minutes; a single-language file is quicker.
+</details>
 
 **3. Use `--offline`:**
 
@@ -233,11 +272,13 @@ python chat.py --offline                                          # the AI still
 python chat.py --offline --provider local                         # unless you use a local model
 ```
 
+If a language isn't in your database, its words are looked up on online Wiktionary instead, and the chat says so. The mode menu shows which languages your database has.
+
 Offline cards are a little different from online ones:
 
 - **Examples:** foreign-language examples include their English translation, for example "manger une pomme — eat an apple".
 - **Capitalisation:** if a word isn't found as typed, the lookup tries other capitalisations, so `haus` finds `Haus`.
-- **Up to date:** the data is only as current as your download. Kaikki refreshes it about once a week.
+- **Up to date:** the data is only as current as your download. `/languages` shows how old it is and whether kaikki.org has newer data.
 
 `wiktionary.db` and the downloaded file are large, so keep them out of git.
 

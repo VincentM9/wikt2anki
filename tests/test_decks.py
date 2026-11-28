@@ -21,7 +21,9 @@ def entry(lang, gloss):
     return {"word": "chat", "lang_code": lang, "pos": "noun", "senses": [{"glosses": [gloss]}]}
 
 
-class DeckTests(unittest.TestCase):
+class OfflineDB:
+    """Mixin: a small offline database with an English and a French entry for "chat"."""
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -32,6 +34,7 @@ class DeckTests(unittest.TestCase):
         self.build([entry("en", "conversation"), entry("fr", "cat")])
 
     def close_lookup(self):
+        offline._languages.pop(self.db, None)
         conn = offline._connections.pop(self.db, None)
         if conn is not None:
             conn.close()
@@ -44,6 +47,9 @@ class DeckTests(unittest.TestCase):
 
     def gloss(self, lang):
         return offline.fetch_definitions("Chat", lang, db_path=self.db)[0][1]
+
+
+class DeckTests(OfflineDB, unittest.TestCase):
 
     def test_compact_filtered_rebuild_and_retry(self):
         updated = [entry("fr", "feline"), entry("en", "ignore")]
@@ -252,3 +258,69 @@ class OpenRouterTests(unittest.TestCase):
         self.assertIsNone(chat.openrouter_free_requests(client))
         client.get.side_effect = RuntimeError("offline")
         self.assertIsNone(chat.openrouter_free_requests(client))
+
+
+class ChatUsabilityTests(OfflineDB, unittest.TestCase):
+    """Missing offline languages, compact tool results and the /commands."""
+
+    def online(self, word, lang, max_defs=3, session=None):
+        return [("Interjection", f"{word} in English", []), ("Noun", "another sense", [])]
+
+    def test_language_missing_offline_is_looked_up_online(self):
+        with patch.object(chat, "cards", {}), patch.object(chat, "offline_db", self.db), \
+                patch.object(chat, "fetch_definitions", side_effect=self.online) as online, \
+                patch("time.sleep"), patch("builtins.print"):
+            result = chat.lookup_words.call({"words": ["hola"], "lang": "es"})
+            self.assertIn("'es' isn't in the offline database (it has: en, fr)", result)
+            self.assertIn("hola: added. (Interjection) hola in English (+1 more)", result)
+            self.assertIn(("hola", "es"), chat.cards)
+            online.assert_called_once()
+            # Languages that are in the database still use it, without going online.
+            chat.lookup_words.call({"words": ["chat"], "lang": "fr"})
+            online.assert_called_once()
+            self.assertIn(("chat", "fr"), chat.cards)
+
+    def test_brief_shortens_long_definitions(self):
+        text = chat.brief([("Noun", "x" * 200, []), ("Verb", "y", [])])
+        self.assertLessEqual(len(text), 90 + len(" (+1 more)"))
+        self.assertTrue(text.endswith("… (+1 more)"))
+        self.assertEqual(chat.brief([("Noun", "cat", [])]), "(Noun) cat")
+
+    def test_split_command_words(self):
+        self.assertEqual(chat.split_command_words("es: hola, buenos días"),
+                         ("es", ["hola", "buenos días"]))
+        self.assertEqual(chat.split_command_words("hola gracias hola"), (None, ["hola", "gracias"]))
+        words = self.root / "list.txt"
+        words.write_text("# greetings\nhola\n\ngracias\n", encoding="utf-8")
+        self.assertEqual(chat.split_command_words(f"fr: {words}"), ("fr", ["hola", "gracias"]))
+
+    def test_commands_change_deck_without_ai_and_ai_is_told(self):
+        seen = []
+
+        def run_turn(client, model, messages):
+            seen.append([dict(m) for m in messages])
+            messages.append({"role": "assistant", "content": "ok"})
+
+        inputs = ["/add es: hola, gracias", "/remove gracias", "/list", "/nope", "what now?",
+                  "and now?"]
+        env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
+        with patch.object(chat, "cards", {}), patch.object(chat, "unsaved", False), \
+                patch.object(chat, "offline_db", None), patch.object(chat, "last_lang", "en"), \
+                patch.dict(os.environ, env, clear=True), \
+                patch("sys.argv", ["chat.py", "--no-menu"]), \
+                patch.object(chat.auth, "ENV_FILE", os.devnull), \
+                patch("builtins.input", side_effect=[*inputs, EOFError]), \
+                patch.object(chat, "make_client", return_value=(anthropic, None, run_turn)), \
+                patch.object(chat, "check_key", return_value=None), \
+                patch.object(chat, "fetch_definitions", side_effect=self.online), \
+                patch("time.sleep"), patch("builtins.print") as printed:
+            chat.main()
+            self.assertEqual(list(chat.cards), [("hola", "es")])
+        output = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("Added 2 of 2 word(s)", output)
+        self.assertIn("1 word(s): hola (es)", output)
+        self.assertIn("Unknown command /nope", output)
+        self.assertEqual(len(seen), 2)  # only the two plain messages went to the AI
+        self.assertIn("changed the deck with commands", seen[0][0]["content"])
+        self.assertIn("hola (es)", seen[0][0]["content"])
+        self.assertEqual(seen[1][-1]["content"], "and now?")  # the note is sent only once

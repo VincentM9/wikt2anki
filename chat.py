@@ -24,6 +24,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import sys
 import time
 from collections import deque
@@ -62,13 +63,21 @@ suitable words yourself and look them up. Use dictionary forms (infinitives, sin
 nouns), since Wiktionary entries for inflected forms only say "plural of ...". If a word \
 is not found or its definitions don't match what the user meant, try a better word or \
 say so. Keep replies short: this is a terminal chat. Save the deck only when the user \
-asks you to."""
+asks you to.
+
+Tool results are the source of truth. If a lookup fails or a note explains something, \
+tell the user the reason the tool gave; don't guess at other causes. Look words up in \
+batches of at most 50 per call. If the user wants hundreds of words, suggest they put \
+them in a text file, one per line, and add it with "/add filename.txt", which doesn't \
+use the AI. The user can also run /add, /remove, /list and /save themselves; a \
+[Deck status] note at the start of their message tells you about changes they made."""
 
 # Cards collected so far: (word, language) -> (back_html, source_url).
 cards = {}
 legacy_guid_lang = "en"
 unsaved = False  # cards changed since the last save
 recent_saves = deque(maxlen=3)  # completed exports not yet acknowledged by a successful turn
+last_lang = "en"  # language of the most recent lookup, the default for /add
 session = requests.Session()
 offline_db = None  # set by --offline: look words up locally instead
 
@@ -77,43 +86,60 @@ offline_db = None  # set by --offline: look words up locally instead
 def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3) -> str:
     """Look up words on English Wiktionary and add every word that is found to the deck.
 
-    Returns each word's definitions as plain text, or why it was not added.
+    Returns each word's first definition, or why it was not added. Send at most 50 words
+    per call.
 
     Args:
         words: Words or phrases to look up, in their dictionary form.
         lang: Language code of the entries to use, e.g. en, fr, de, es, ja.
         max_defs: Maximum number of definitions to keep per word (1-10).
     """
-    global unsaved
+    global unsaved, last_lang
     max_defs = max(1, min(max_defs, 10))
+    last_lang = lang
     lines = []
-    for word in words:
-        word = word.strip()
-        if not word:
-            continue
+    use_offline = bool(offline_db) and lang in offline.languages(offline_db)
+    if offline_db and not use_offline:
+        have = ", ".join(offline.languages(offline_db)) or "none"
+        lines.append(f"Note: '{lang}' isn't in the offline database (it has: {have}), so "
+                     "these words were looked up on online Wiktionary instead.")
+        print(f"  ({offline.language_name(lang)} isn't in {offline_db}, looking it up online)")
+    words = [w.strip() for w in words if w.strip()]
+    for i, word in enumerate(words, 1):
+        counter = f"[{i}/{len(words)}] " if len(words) > 1 else ""
         try:
-            if offline_db:
+            if use_offline:
                 defs = offline.fetch_definitions(word, lang, max_defs, db_path=offline_db)
             else:
                 defs = fetch_definitions(word, lang, max_defs=max_defs, session=session)
         except requests.RequestException as e:
             lines.append(f"{word}: error ({e})")
-            print(f"  {word}: error", file=sys.stderr)
+            print(f"  {counter}{word}: error", file=sys.stderr)
             continue
         if defs:
             source = f"https://en.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
             cards[word, lang] = (format_back(defs), source)
             unsaved = True
-            summary = "; ".join(f"({pos}) {d}" for pos, d, _ in defs)
-            lines.append(f"{word}: added. {summary}")
-            print(f"  {word}: {len(defs)} definition(s)")
+            lines.append(f"{word}: added. {brief(defs)}")
+            print(f"  {counter}{word}: {len(defs)} definition(s)")
         else:
             lines.append(f"{word}: no '{lang}' entry found, not added")
-            print(f"  {word}: not found", file=sys.stderr)
-        if not offline_db:
+            print(f"  {counter}{word}: not found", file=sys.stderr)
+        if not use_offline:
             time.sleep(0.5)  # be polite to Wiktionary
     lines.append(f"Deck now has {len(cards)} word(s).")
     return "\n".join(lines)
+
+
+def brief(defs, limit=90):
+    """The first definition, shortened, plus how many more there are. Keeps tool results small."""
+    pos, gloss, _ = defs[0]
+    text = f"({pos}) {gloss}"
+    if len(text) > limit:
+        text = text[:limit - 1].rstrip() + "…"
+    if len(defs) > 1:
+        text += f" (+{len(defs) - 1} more)"
+    return text
 
 
 @beta_tool
@@ -195,6 +221,96 @@ def recovery_note():
 
 
 TOOLS = [lookup_words, remove_words, list_words, save_deck]
+
+HELP = """Commands (these don't use the AI, so they're instant and free):
+  /add WORDS      look up words and add them:  /add es: hola, gracias, buenos días
+  /add FILE       add every word in a text file (one per line, # starts a comment)
+  /remove WORDS   remove words:  /remove hola, gracias   (or /remove es: hola)
+  /list           show the words in the deck
+  /save FILE      save the deck as .apkg (Anki package) or .tsv
+  /languages      show downloaded dictionary languages and whether they're up to date
+  /download LANG  download a language for offline lookups:  /download es  /download Galician
+  /update [LANG]  update all downloaded languages, or only some:  /update es fr
+  /update app     update wikt2anki itself from GitHub
+  /help           show this help
+  quit            exit
+Separate words with commas (or spaces, if there are no phrases). Start with a language
+code and a colon, such as es: or fr:, to choose the language. Otherwise /add uses the
+language of the last lookup (currently {lang})."""
+
+
+def split_command_words(arg):
+    """'es: hola, buenos días' -> ("es", ["hola", "buenos días"]); no prefix -> (None, ...)."""
+    lang = None
+    match = re.match(r"([a-z]{2,3}(?:-[a-z]+)?):\s*(.*)", arg.strip(), re.S)
+    if match:
+        lang, arg = match.groups()
+    if os.path.isfile(arg.strip()):
+        with open(arg.strip(), encoding="utf-8") as f:
+            words = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    else:
+        words = [w.strip() for w in (arg.split(",") if "," in arg else arg.split())]
+    return lang, list(dict.fromkeys(w for w in words if w))
+
+
+def run_data_command(name, args):
+    """/languages, /download and /update. Returns False: they never change the deck."""
+    import updates  # needs rich, so only load it when it's used
+    db = offline_db or offline.DEFAULT_DB
+    if name == "/languages":
+        updates.show_languages(db)
+    elif name == "/download":
+        if not args:
+            print("Usage: /download es  (a language code or name, e.g. /download Galician)")
+            return False
+        updates.download_languages(args, db)
+        if not offline_db and os.path.exists(db):
+            print("You're in online mode, so lookups still use online Wiktionary. Choose "
+                  "Offline mode (or --offline) next time to use the downloaded data.")
+    elif args == ["app"]:
+        if updates.update_app():
+            print("Your current deck is still in memory: save it before restarting.")
+    else:
+        updates.update_languages(args, db)
+    return False
+
+
+def run_command(text):
+    """Handle a /command typed by the user. Returns True if it changed the deck."""
+    name, _, arg = text.partition(" ")
+    if name == "/help":
+        print(HELP.format(lang=last_lang))
+    elif name == "/list":
+        print(list_words.call({}))
+    elif name == "/save":
+        if not arg.strip():
+            print("Usage: /save filename.apkg or /save filename.tsv")
+            return False
+        try:
+            print(save_deck.call({"filename": arg.strip()}))
+        except Exception as e:
+            print(f"Save failed: {e}. Your deck is still in memory.")
+    elif name in ("/languages", "/download", "/update"):
+        return run_data_command(name, arg.split())
+    elif name in ("/add", "/remove"):
+        lang, words = split_command_words(arg)
+        if not words:
+            print(f"Usage: {name} word, word, ...  (see /help)")
+            return False
+        before = dict(cards)
+        if name == "/remove":
+            print(remove_words.call({"words": words, "lang": lang or ""}))
+            return cards != before
+        try:
+            result = lookup_words.call({"words": words, "lang": lang or last_lang})
+        except KeyboardInterrupt:
+            print(f"\n(stopped, {len(cards) - len(before)} word(s) added so far)")
+            return cards != before
+        found = sum(1 for line in result.splitlines() if ": added." in line)
+        print(f"Added {found} of {len(words)} word(s). Deck now has {len(cards)} word(s).")
+    else:
+        print(f"Unknown command {name}. Type /help for the list.")
+    return False
 
 
 def run_turn_claude(client, model, messages):
@@ -496,13 +612,13 @@ def main():
         if left:
             note = f"{left} free requests left today"
     messages = []
-    interrupted_changes = False
+    interrupted_changes = changed_by_user = False
     recent_saves.clear()
     if menus:
         tui.welcome(provider, model, "offline" if offline_db else "online", note)
     else:
         print(f"Using {provider} ({model}). Tell me what words you want flashcards for. "
-              "Type 'quit' to exit.")
+              "Type /help for commands or 'quit' to exit.")
         if note:
             print(f"({note})")
     while True:
@@ -515,22 +631,18 @@ def main():
             continue
         if text.lower() in ("quit", "exit"):
             break
-        parts = text.split(maxsplit=1)
-        if parts[0] == "/save":
-            if len(parts) == 1:
-                print("Usage: /save filename.apkg or /save filename.tsv")
-                continue
-            try:
-                print(save_deck.call({"filename": parts[1]}))
-            except Exception as e:
-                print(f"Save failed: {e}. Your deck is still in memory.")
+        if text.startswith("/"):
+            # The AI doesn't see these, so tell it about deck changes with the next message.
+            changed_by_user = run_command(text) or changed_by_user
             continue
 
         turn_start = len(messages)
         cards_before = dict(cards)
         content = text
-        if interrupted_changes or recent_saves:
+        if interrupted_changes or recent_saves or changed_by_user:
             prefix = "Previous turn interrupted. " if interrupted_changes else ""
+            if changed_by_user:
+                prefix += "The user changed the deck with commands. "
             content = f"{prefix}{recovery_note()}\n\n{text}"
         messages.append({"role": "user", "content": content})
         try:
@@ -563,7 +675,7 @@ def main():
             if cards:
                 print(f"Your {len(cards)} collected word(s) are kept. Ask to save the deck to be safe.")
         else:
-            interrupted_changes = False
+            interrupted_changes = changed_by_user = False
             recent_saves.clear()
             continue
         # The turn failed part-way: drop it so the history stays valid for the next one.
