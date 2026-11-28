@@ -138,7 +138,7 @@ Other things you can ask for:
 - **A topic or level:** for example, "30 GRE words about arguing".
 - **Changes to the list:** ask the AI to list what's in the deck so far, or to remove words.
 
-The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the script from. Each message you send costs a small amount of API usage. To leave, type `quit`. If you quit with unsaved changes, the script tells you.
+The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the script from. To save directly without an API call (including if your key stops working), type `/save words.apkg` or `/save words.tsv`. Each message sent to the AI costs a small amount of API usage. To leave, type `quit`. If you quit with unsaved changes, the script tells you.
 
 ## Offline mode
 

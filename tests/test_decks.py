@@ -7,7 +7,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import anthropic
 import genanki
@@ -175,3 +175,45 @@ class ChatLoopTests(unittest.TestCase):
             [self.add_card_then(RuntimeError("x")), fail, self.reply])
         self.assertIn("chat (fr)", seen[2][0]["content"])
         self.assertTrue(seen[2][0]["content"].endswith("next"))
+
+    def test_rejected_key_allows_local_save_and_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            previous = os.getcwd()
+            try:
+                os.chdir(directory)
+                Path("blocked.tsv").mkdir()
+                error = anthropic.AuthenticationError("Rejected", response=Mock(status_code=401), body=None)
+                seen, _ = self.run_chat(
+                    ["add chat", "/save blocked.tsv", "/save rescued deck.tsv", "quit"],
+                    [self.add_card_then(error)])
+                self.assertEqual(len(seen), 1)
+                self.assertIn("<li>cat</li>", Path("rescued deck.tsv").read_text())
+            finally:
+                os.chdir(previous)
+
+    def test_completed_save_survives_dropped_turn(self):
+        def add(messages):
+            chat.cards["chat", "fr"] = ("cat", "src")
+            self.reply(messages)
+
+        def save_then_fail(messages):
+            chat.save_deck.call({"filename": "saved.tsv"})
+            raise RuntimeError("connection lost")
+
+        with patch.object(chat, "write_tsv") as writer:
+            seen, _ = self.run_chat(["add", "save", "where?", "again"],
+                                    [add, save_then_fail, self.reply, self.reply])
+        writer.assert_called_once()
+        self.assertIn(os.path.abspath("saved.tsv"), seen[2][-1]["content"])
+        self.assertEqual(seen[3][-1]["content"], "again")
+
+    def test_recovery_message_is_bounded_for_large_deck_and_long_words(self):
+        def bulk_add(messages):
+            for i in range(5000):
+                chat.cards[str(i) + "x" * 500, "en"] = ("definition", "src")
+            raise KeyboardInterrupt()
+
+        seen, _ = self.run_chat(["add", "continue"], [bulk_add, self.reply])
+        content = seen[1][-1]["content"]
+        self.assertIn("5000 word(s)", content)
+        self.assertLess(len(content), 400)

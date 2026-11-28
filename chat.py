@@ -21,6 +21,8 @@ import json
 import os
 import sys
 import time
+from collections import deque
+from itertools import islice
 from urllib.parse import quote
 
 import anthropic
@@ -55,6 +57,7 @@ asks you to."""
 cards = {}
 legacy_guid_lang = "en"
 unsaved = False  # cards changed since the last save
+recent_saves = deque(maxlen=3)  # completed exports not yet acknowledged by a successful turn
 session = requests.Session()
 offline_db = None  # set by --offline: look words up locally instead
 
@@ -161,10 +164,23 @@ def save_deck(deck_name: str = "Wiktionary Vocabulary", filename: str = "wiktion
         return "Not saved: the file name must end in .apkg or .tsv."
     unsaved = False
     path = os.path.abspath(filename)
+    recent_saves.append(path)
     print(f"  saved {len(rows)} card(s) to {path}")
     if filename.endswith(".tsv"):
         return f"Saved {len(rows)} card(s) to {path}."
     return f"Saved {len(rows)} card(s) to {path} (deck '{deck_name}')."
+
+
+def recovery_note():
+    sample = ", ".join(f"{word[:60]} ({lang[:12]})" for word, lang in islice(cards, 3))
+    if len(cards) > 3:
+        sample += ", …"
+    summary = f"Current deck: {len(cards)} word(s)"
+    if sample:
+        summary += f", including {sample}"
+    if recent_saves:
+        summary += ". Recent completed saves: " + "; ".join(recent_saves)
+    return f"[Deck status: {summary}.]"
 
 
 TOOLS = [lookup_words, remove_words, list_words, save_deck]
@@ -326,7 +342,8 @@ def main():
 
     model = args.model or PROVIDERS[provider][1]
     messages = []
-    deck_note = None  # tells the AI about deck changes from a turn that was dropped
+    interrupted_changes = False
+    recent_saves.clear()
     print(f"Using {provider} ({model}). Tell me what words you want flashcards for. "
           "Type 'quit' to exit.")
     while True:
@@ -339,10 +356,23 @@ def main():
             continue
         if text.lower() in ("quit", "exit"):
             break
+        parts = text.split(maxsplit=1)
+        if parts[0] == "/save":
+            if len(parts) == 1:
+                print("Usage: /save filename.apkg or /save filename.tsv")
+                continue
+            try:
+                print(save_deck.call({"filename": parts[1]}))
+            except Exception as e:
+                print(f"Save failed: {e}. Your deck is still in memory.")
+            continue
 
         turn_start = len(messages)
         cards_before = dict(cards)
-        content = f"{deck_note}\n\n{text}" if deck_note else text
+        content = text
+        if interrupted_changes or recent_saves:
+            prefix = "Previous turn interrupted. " if interrupted_changes else ""
+            content = f"{prefix}{recovery_note()}\n\n{text}"
         messages.append({"role": "user", "content": content})
         try:
             run_turn(client, model, messages)
@@ -350,7 +380,8 @@ def main():
             print("\n(interrupted)")
         # anthropic and openai name their exceptions the same way.
         except api.AuthenticationError:
-            sys.exit("Your API key was rejected.")
+            print("Your API key was rejected. Use /save filename.apkg or /save filename.tsv "
+                  "to save locally without an API call, then quit.")
         except api.RateLimitError:
             print("\nRate-limited by the API. Wait a moment and try again.")
         except api.NotFoundError as e:
@@ -364,15 +395,14 @@ def main():
             if cards:
                 print(f"Your {len(cards)} collected word(s) are kept. Ask to save the deck to be safe.")
         else:
-            deck_note = None
+            interrupted_changes = False
+            recent_saves.clear()
             continue
         # The turn failed part-way: drop it so the history stays valid for the next one.
         del messages[turn_start:]
         # Lookups or removals that ran before the failure are kept in `cards`, but the AI
         # no longer sees them in the history, so tell it the current deck on the next turn.
-        if cards != cards_before or deck_note:
-            deck_note = ("[Note: my previous request was interrupted, but the deck was changed "
-                         f"before that. Current deck: {list_words.call({})}]")
+        interrupted_changes = interrupted_changes or cards != cards_before or bool(recent_saves)
 
     if unsaved:
         print(f"Note: the deck's last changes weren't saved ({len(cards)} word(s) collected).")
