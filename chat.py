@@ -3,8 +3,8 @@
 
 Ask for words in plain language ("20 French kitchen words", "the hard words in this
 paragraph: ...") and the AI picks them, looks them up with make_deck.py, and saves the deck.
-Works with Claude, OpenAI or Gemini: paste your API key at startup and the script works
-out which provider it belongs to. It can also use a local model through any
+Works with Claude, OpenAI, Gemini or OpenRouter (which has free models): paste your API
+key at startup and the script works out which provider it belongs to. It can also use a local model through any
 OpenAI-compatible server (Ollama, llama.cpp, LM Studio, ...), with no API key.
 
 Usage:
@@ -12,10 +12,12 @@ Usage:
     python chat.py --no-menu             # plain prompts (also used when input isn't a terminal)
     python chat.py --provider gemini
     python chat.py --provider openai --model gpt-5
+    python chat.py --provider openrouter                  # free models, free API key
     python chat.py --provider local --model gemma4:e4b   # Ollama on this computer
 
 Requires: pip install -r requirements.txt, and an API key (except with --provider local).
-Setting ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY skips the key prompt.
+Setting ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY or OPENROUTER_API_KEY skips the
+key prompt.
 """
 
 import argparse
@@ -32,6 +34,7 @@ import anthropic
 import requests
 from anthropic import beta_tool
 
+import auth
 import offline
 from make_deck import fetch_definitions, format_back, write_apkg, write_tsv
 
@@ -40,10 +43,13 @@ PROVIDERS = {
     "claude": ("ANTHROPIC_API_KEY", "claude-opus-5-5"),
     "openai": ("OPENAI_API_KEY", "gpt-5"),
     "gemini": ("GEMINI_API_KEY", "gemini-3.5-flash"),
+    # openrouter/free routes each request to one of OpenRouter's free models.
+    "openrouter": ("OPENROUTER_API_KEY", "openrouter/free"),
     "local": (None, "gemma4:e4b"),  # no key: any OpenAI-compatible server, see --base-url
 }
 LOCAL_BASE_URL = "http://localhost:11434/v1"  # Ollama's default
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 SYSTEM = """You help the user build Anki flashcard decks of vocabulary.
 
 You can look up words on English Wiktionary, keep a list of the words that were found, \
@@ -254,14 +260,32 @@ def make_client(provider, key, base_url=None):
         # CPU or NPU can be slow, so allow more time per request.
         client = openai.OpenAI(api_key="local", base_url=base_url or LOCAL_BASE_URL, timeout=600)
         return openai, client, run_turn_openai
-    base_url = GEMINI_BASE_URL if provider == "gemini" else None
-    return openai, openai.OpenAI(api_key=key, base_url=base_url, timeout=120), run_turn_openai
+    base_url = {"gemini": GEMINI_BASE_URL, "openrouter": OPENROUTER_BASE_URL}.get(provider)
+    # OpenRouter shows the app name on its activity page.
+    headers = {"X-Title": "wikt2anki"} if provider == "openrouter" else None
+    client = openai.OpenAI(api_key=key, base_url=base_url, timeout=120, default_headers=headers)
+    return openai, client, run_turn_openai
+
+
+def openrouter_free_models(models):
+    """IDs of the free models that can call tools, from OpenRouter's /models list."""
+    def is_free(model):
+        pricing = model.get("pricing") or {}
+        try:
+            return all(float(pricing.get(k) or 0) == 0 for k in ("prompt", "completion"))
+        except (TypeError, ValueError):
+            return False
+    return [m["id"] for m in models
+            if is_free(m) and "tools" in (m.get("supported_parameters") or [])
+            and m["id"] != PROVIDERS["openrouter"][1]]
 
 
 def guess_provider(key):
     """Work out which provider an API key belongs to from its prefix, or None."""
     if key.startswith("sk-ant-"):
         return "claude"
+    if key.startswith("sk-or-"):
+        return "openrouter"
     if key.startswith("sk-"):
         return "openai"
     if key.startswith(("AIza", "AQ.")):
@@ -269,8 +293,16 @@ def guess_provider(key):
     return None
 
 
-def ask_for_key():
-    prompt = "Paste your API key (Claude, OpenAI or Gemini): "
+KEY_PAGES = {"claude": "console.anthropic.com", "openai": "platform.openai.com/api-keys",
+             "gemini": "aistudio.google.com/apikey", "openrouter": "openrouter.ai/keys, free"}
+NAMES = {"claude": "Claude", "openai": "OpenAI", "gemini": "Gemini", "openrouter": "OpenRouter"}
+
+
+def ask_for_key(provider=None):
+    if provider:
+        prompt = f"Paste your {NAMES[provider]} API key (get one at {KEY_PAGES[provider]}): "
+    else:
+        prompt = "Paste your API key (Claude, OpenAI, Gemini or OpenRouter): "
     try:
         # getpass hides the key as you paste it, but needs a real terminal.
         key = getpass.getpass(prompt) if sys.stdin.isatty() else input(prompt)
@@ -283,18 +315,21 @@ def ask_for_key():
 def ask_for_provider():
     while True:
         try:
-            answer = input("Which provider is this key for? (claude/openai/gemini): ")
+            answer = input("Which provider is this key for? (claude/openai/gemini/openrouter): ")
         except (EOFError, KeyboardInterrupt):
             print()
             sys.exit(1)
-        if answer.strip().lower() in ("claude", "openai", "gemini"):
+        if answer.strip().lower() in ("claude", "openai", "gemini", "openrouter"):
             return answer.strip().lower()
 
 
 def check_key(api, client):
-    """Return why the key doesn't work, or None if it does. Listing models is free."""
+    """Return why the key doesn't work, or None if it does. These checks are free."""
     try:
-        client.models.list()
+        if str(client.base_url).startswith(OPENROUTER_BASE_URL):
+            client.get("/key", cast_to=object)  # OpenRouter lists models even for bad keys
+        else:
+            client.models.list()
     except api.APIStatusError as e:
         detail = str(e.message)
         if client.api_key:
@@ -306,6 +341,15 @@ def check_key(api, client):
                      "Is it running? (For Ollama: ollama serve)")
         sys.exit("Couldn't reach the API. Check your internet connection.")
     return None
+
+
+def openrouter_free_requests(client):
+    """Today's free-model requests left on an OpenRouter key, as "N of M", or None."""
+    try:
+        counts = client.get("/key", cast_to=object)["data"]["free_model_daily_requests"]
+        return f"{counts['remaining']} of {counts['limit']}"
+    except Exception:  # only informational, so never fail the session over it
+        return None
 
 
 def check_local_model(client, model):
@@ -335,26 +379,55 @@ def main():
                         "unless you use --provider local.")
     p.add_argument("--no-menu", action="store_true",
                    help="skip the arrow-key menus and welcome screen")
+    p.add_argument("--login", action="store_true",
+                   help="log in to OpenRouter in the browser instead of pasting a key "
+                        "(implies --provider openrouter)")
     args = p.parse_args()
+    # Keys saved in .env work like environment variables (real ones take priority).
+    from_dotenv = auth.load_env(auth.ENV_FILE)
     if args.base_url and args.provider is None:
         args.provider = "local"
+    if args.login:
+        if args.provider not in (None, "openrouter"):
+            p.error("--login only works with --provider openrouter")
+        args.provider = "openrouter"
     menus = not args.no_menu and sys.stdin.isatty() and sys.stdout.isatty()
     if menus:
         import tui  # needs questionary and rich, so only load it when it's used
 
-        def list_local_models():
-            api, client, _ = make_client("local", None, args.base_url)
-            try:
-                return [m.id for m in client.models.list()]
-            except api.APIConnectionError:
-                return None
-            except Exception:
-                return []
+        def list_models(provider):
+            """Models for the model menu ([] skips it), or a message if the server is down."""
+            if provider == "local":
+                api, client, _ = make_client("local", None, args.base_url)
+                try:
+                    return [m.id for m in client.models.list()]
+                except api.APIConnectionError:
+                    return (f"Couldn't reach the local model server at {client.base_url}. "
+                            "Is it running? (For Ollama: ollama serve)")
+                except Exception:
+                    return []
+            if provider == "openrouter":  # the list is public, so no key is needed yet
+                try:
+                    reply = session.get(f"{OPENROUTER_BASE_URL}/models", timeout=20)
+                    free = openrouter_free_models(reply.json()["data"])
+                except (requests.RequestException, ValueError, KeyError, TypeError):
+                    return []  # use the default, openrouter/free
+                default = PROVIDERS["openrouter"][1]
+                return [(f"{default}  any free model, chosen per request", default), *free]
+            return []
 
-        args.offline, args.provider, model = tui.setup(
-            "wiktionary.db", PROVIDERS, list_local_models,
+        def sign_in_choices(provider):
+            """How to get an OpenRouter key, if there isn't one yet ([] skips the menu)."""
+            if provider != "openrouter" or args.login or os.environ.get("OPENROUTER_API_KEY"):
+                return []
+            return [("Log in with your browser  creates a key on your account", "browser"),
+                    ("Paste an API key", "paste")]
+
+        args.offline, args.provider, model, sign_in = tui.setup(
+            "wiktionary.db", PROVIDERS, list_models, sign_in_choices,
             args.offline, args.provider, args.model)
         args.model = args.model or model
+        args.login = args.login or sign_in == "browser"
     if args.base_url and args.provider != "local":
         p.error("--base-url only works with --provider local")
     global legacy_guid_lang
@@ -369,11 +442,14 @@ def main():
     # A key already set in the environment skips the prompt.
     provider, key = args.provider, None
     for name, (env, _) in PROVIDERS.items():
+        if args.login and name == "openrouter":
+            break  # --login asks for a new key even if one is saved
         if env and provider in (None, name) and os.environ.get(env):
             provider, key = name, os.environ[env]
-            print(f"Using the API key in {env}.")
+            print(f"Using the API key in {'.env' if env in from_dotenv else env}.")
             break
     from_env = key is not None
+    login = args.login
 
     while True:
         if provider == "local":
@@ -381,7 +457,15 @@ def main():
             check_key(api, client)  # exits if the server can't be reached
             break
         if key is None:
-            key = ask_for_key()
+            if login:
+                login = False  # if it fails, fall back to pasting a key
+                try:
+                    key = auth.openrouter_login()
+                except RuntimeError as e:
+                    print(f"{e}. You can paste an API key instead.")
+                    continue
+            else:
+                key = ask_for_key(args.provider)
             if not key:
                 continue
             if args.provider is None:
@@ -390,22 +474,37 @@ def main():
         problem = check_key(api, client)
         if problem is None:
             break
+        env = PROVIDERS[provider][0]
+        if from_env and env not in from_dotenv:
+            sys.exit(f"{problem.rstrip('.')}. Check {env}.")
         if from_env:
-            sys.exit(f"{problem}. Check {PROVIDERS[provider][0]}.")
-        print(f"{problem}. Try again.")
-        key, provider = None, args.provider
+            print(f"The key saved in .env was rejected: {problem.rstrip('.')}.")
+        else:
+            print(f"{problem.rstrip('.')}. Try again.")
+        key, provider, from_env = None, args.provider, False
+
+    if key is not None and not from_env:
+        auth.save_env(PROVIDERS[provider][0], key, auth.ENV_FILE)
+        print("Saved the key to .env, so you won't be asked for it next time.")
 
     model = args.model or PROVIDERS[provider][1]
+    note = None
     if provider == "local":
         check_local_model(client, model)
+    elif provider == "openrouter" and model.endswith((":free", "openrouter/free")):
+        left = openrouter_free_requests(client)
+        if left:
+            note = f"{left} free requests left today"
     messages = []
     interrupted_changes = False
     recent_saves.clear()
     if menus:
-        tui.welcome(provider, model, "offline" if offline_db else "online")
+        tui.welcome(provider, model, "offline" if offline_db else "online", note)
     else:
         print(f"Using {provider} ({model}). Tell me what words you want flashcards for. "
               "Type 'quit' to exit.")
+        if note:
+            print(f"({note})")
     while True:
         try:
             text = input("\nyou> ").strip()
@@ -444,8 +543,14 @@ def main():
                   "to save locally without an API call, then quit.")
         except api.RateLimitError:
             print("\nRate-limited by the API. Wait a moment and try again.")
+            if provider == "openrouter":
+                print("Free OpenRouter models have per-minute and daily limits, and busy ones "
+                      "are often rate-limited. Try again later or pick another model.")
         except api.NotFoundError as e:
             print(f"\nModel or endpoint not found ({e.message}). Try a different --model.")
+            if provider == "openrouter":
+                print("If it mentions your data policy, free models may need to be allowed "
+                      "at https://openrouter.ai/settings/privacy")
         except api.APIStatusError as e:
             print(f"\nAPI error ({e.status_code}): {e.message}")
         except api.APIConnectionError:

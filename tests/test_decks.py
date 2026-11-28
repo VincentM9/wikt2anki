@@ -122,6 +122,7 @@ class ChatLoopTests(unittest.TestCase):
         with patch.object(chat, "cards", {}), patch.object(chat, "unsaved", False), \
                 patch.dict(os.environ, env, clear=True), \
                 patch("sys.argv", ["chat.py", "--no-menu"]), \
+                patch.object(chat.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=[*inputs, EOFError]), \
                 patch.object(chat, "make_client", return_value=(anthropic, None, run_turn)), \
                 patch.object(chat, "check_key", return_value=None), \
@@ -217,3 +218,37 @@ class ChatLoopTests(unittest.TestCase):
         content = seen[1][-1]["content"]
         self.assertIn("5000 word(s)", content)
         self.assertLess(len(content), 400)
+
+
+class OpenRouterTests(unittest.TestCase):
+
+    def test_key_prefixes(self):
+        self.assertEqual(chat.guess_provider("sk-or-v1-abc"), "openrouter")
+        self.assertEqual(chat.guess_provider("sk-ant-abc"), "claude")
+        self.assertEqual(chat.guess_provider("sk-proj-abc"), "openai")
+
+    def test_free_models_need_zero_price_and_tools(self):
+        models = [
+            {"id": "a:free", "pricing": {"prompt": "0", "completion": "0"},
+             "supported_parameters": ["tools", "temperature"]},
+            {"id": "no-tools:free", "pricing": {"prompt": "0", "completion": "0"},
+             "supported_parameters": ["temperature"]},
+            {"id": "paid", "pricing": {"prompt": "0.000001", "completion": "0.000002"},
+             "supported_parameters": ["tools"]},
+            {"id": "odd-price", "pricing": {"prompt": "-1"}, "supported_parameters": ["tools"]},
+            {"id": "bad-price", "pricing": {"prompt": "n/a"}, "supported_parameters": ["tools"]},
+            {"id": "missing-fields"},
+            {"id": "openrouter/free", "pricing": {"prompt": "0", "completion": "0"},
+             "supported_parameters": ["tools"]},  # offered separately as the default
+        ]
+        self.assertEqual(chat.openrouter_free_models(models), ["a:free"])
+
+    def test_free_requests_left(self):
+        client = Mock()
+        client.get.return_value = {"data": {"free_model_daily_requests":
+                                            {"used": 8, "limit": 50, "remaining": 42}}}
+        self.assertEqual(chat.openrouter_free_requests(client), "42 of 50")
+        client.get.return_value = {"data": {}}  # field missing: show nothing, don't fail
+        self.assertIsNone(chat.openrouter_free_requests(client))
+        client.get.side_effect = RuntimeError("offline")
+        self.assertIsNone(chat.openrouter_free_requests(client))

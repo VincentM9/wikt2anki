@@ -72,12 +72,17 @@ def choose_mode(db_path, default=None, back=False):
 def choose_provider(providers, default=None, back=False):
     """`providers` maps name -> (API key variable or None, default model)."""
     labels = {"claude": "Claude", "openai": "OpenAI", "gemini": "Gemini",
-              "local": "Local    Ollama or another server on this computer"}
+              "openrouter": "OpenRouter", "local": "Local"}
+    notes = {"openrouter": "free models available",
+             "local": "Ollama or another server on this computer"}
     choices = []
     for name, (env, model) in providers.items():
-        label = labels.get(name, name)
+        label = f"{labels.get(name, name):<11}"
         if env:
-            label = f"{label:<8} {model}"
+            label += model
+        if name in notes:
+            label += ("  " if env else "") + notes[name]
+        if env:
             if os.environ.get(env):
                 label += f"  (key found in {env})"
         choices.append(questionary.Choice(label, value=name))
@@ -85,19 +90,26 @@ def choose_provider(providers, default=None, back=False):
 
 
 def choose_model(models, default=None, back=False):
-    """Pick one of the models a local server offers."""
-    return _select("Model", models, default if default in models else None, back)
+    """Pick a model. Each entry is a model ID or a (label, model ID) pair."""
+    choices = [questionary.Choice(m[0], value=m[1]) if isinstance(m, tuple) else m
+               for m in models]
+    ids = [m[1] if isinstance(m, tuple) else m for m in models]
+    return _select("Model", choices, default if default in ids else None, back)
 
 
-def setup(db_path, providers, list_local_models, offline=None, provider=None, model=None):
+def setup(db_path, providers, list_models, sign_in_choices, offline=None, provider=None,
+          model=None):
     """Ask for whatever wasn't given on the command line, with ← going back a menu.
 
-    `list_local_models()` returns the local server's models, or None if it can't be reached.
-    Returns (offline DB path or None, provider, model or None for the provider's default).
+    `list_models(provider)` returns the choices for the model menu (an empty list skips
+    it, so the provider's default model is used), or an error message as a string.
+    `sign_in_choices(provider)` returns (label, value) pairs for how to sign in, or [].
+    Returns (offline DB path or None, provider, model or None for the provider's default,
+    sign-in choice or None).
     """
     answers = {"mode": None if offline is None else "offline", "provider": provider,
-               "model": model}
-    steps = [name for name in ("mode", "provider", "model") if answers[name] is None]
+               "model": model, "sign_in": None}
+    steps = [name for name in ("mode", "provider", "model", "sign_in") if answers[name] is None]
     shown = []  # steps whose menu was shown, so ← knows where to go
     i = 0
     while i < len(steps):
@@ -106,20 +118,25 @@ def setup(db_path, providers, list_local_models, offline=None, provider=None, mo
             answer = choose_mode(db_path, answers["mode"], back)
         elif step == "provider":
             answer = choose_provider(providers, answers["provider"], back)
-        elif answers["provider"] != "local":
-            answers["model"] = None  # cloud providers use their default model
-            i += 1
-            continue
+        elif step == "sign_in":
+            choices = sign_in_choices(answers["provider"])
+            if not choices:
+                answers["sign_in"] = None
+                i += 1
+                continue
+            answer = _select("Sign in", [questionary.Choice(label, value=value)
+                                         for label, value in choices],
+                             answers["sign_in"], back)
         else:
-            models = list_local_models()
-            if models is None:
-                console.print("[red]Couldn't reach the local model server. Is it running? "
-                              "(For Ollama: ollama serve)[/red]")
-                if not shown:  # --provider local was given, so there's no menu to go back to
+            models = list_models(answers["provider"])
+            if isinstance(models, str):
+                console.print(Text(models, style="red"))
+                if not shown:  # --provider was given, so there's no menu to go back to
                     sys.exit(1)
                 answer = BACK
             elif not models:
-                i += 1  # the server lists nothing, so let chat.py use the default name
+                answers["model"] = None  # no menu: use the provider's default model
+                i += 1
                 continue
             else:
                 answer = choose_model(models, answers["model"], back)
@@ -130,10 +147,10 @@ def setup(db_path, providers, list_local_models, offline=None, provider=None, mo
         shown.append(i)
         i += 1
     db = offline or (db_path if answers["mode"] == "offline" else None)
-    return db, answers["provider"], answers["model"]
+    return db, answers["provider"], answers["model"], answers["sign_in"]
 
 
-def welcome(provider, model, mode):
+def welcome(provider, model, mode, note=None):
     """Clear the screen and show the Anki logo with the session details, centered."""
     console.clear()
     star = Text(STAR, style="bold #ffffff", justify="left")
@@ -141,6 +158,8 @@ def welcome(provider, model, mode):
                  border_style="#a8c8f0", width=32, padding=(1, 2))
     title = Text("wikt2anki", style="bold #4a90e2", justify="center")
     details = Text(f"{provider} · {model} · {mode}", style="#a0a0a0", justify="center")
+    if note:
+        details.append(f"\n{note}", style="#808080")
     hints = Text("Ask for words, e.g. \"20 French kitchen words\".\n"
                  "/save deck.apkg to save · quit to exit",
                  style="#808080", justify="center")

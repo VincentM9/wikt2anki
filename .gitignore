@@ -5,3 +5,4 @@ __pycache__/
 *.jsonl.gz
 *.db
 .venv/
+.env
