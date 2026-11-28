@@ -8,13 +8,14 @@ out which provider it belongs to. It can also use a local model through any
 OpenAI-compatible server (Ollama, llama.cpp, LM Studio, ...), with no API key.
 
 Usage:
-    python chat.py                       # asks for a key, unless one is set in the environment
+    python chat.py                       # arrow-key menus for mode and provider
+    python chat.py --no-menu             # plain prompts (also used when input isn't a terminal)
     python chat.py --provider gemini
     python chat.py --provider openai --model gpt-5
     python chat.py --provider local --model gemma4:e4b   # Ollama on this computer
 
-Requires: pip install anthropic openai requests genanki, and an API key. Setting
-ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY skips the prompt.
+Requires: pip install -r requirements.txt, and an API key (except with --provider local).
+Setting ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY skips the key prompt.
 """
 
 import argparse
@@ -332,7 +333,28 @@ def main():
                    help="look words up in a database built by offline.py instead of online "
                         "Wiktionary (default DB: wiktionary.db). The AI still needs internet "
                         "unless you use --provider local.")
+    p.add_argument("--no-menu", action="store_true",
+                   help="skip the arrow-key menus and welcome screen")
     args = p.parse_args()
+    if args.base_url and args.provider is None:
+        args.provider = "local"
+    menus = not args.no_menu and sys.stdin.isatty() and sys.stdout.isatty()
+    if menus:
+        import tui  # needs questionary and rich, so only load it when it's used
+
+        def list_local_models():
+            api, client, _ = make_client("local", None, args.base_url)
+            try:
+                return [m.id for m in client.models.list()]
+            except api.APIConnectionError:
+                return None
+            except Exception:
+                return []
+
+        args.offline, args.provider, model = tui.setup(
+            "wiktionary.db", PROVIDERS, list_local_models,
+            args.offline, args.provider, args.model)
+        args.model = args.model or model
     if args.base_url and args.provider != "local":
         p.error("--base-url only works with --provider local")
     global legacy_guid_lang
@@ -379,8 +401,11 @@ def main():
     messages = []
     interrupted_changes = False
     recent_saves.clear()
-    print(f"Using {provider} ({model}). Tell me what words you want flashcards for. "
-          "Type 'quit' to exit.")
+    if menus:
+        tui.welcome(provider, model, "offline" if offline_db else "online")
+    else:
+        print(f"Using {provider} ({model}). Tell me what words you want flashcards for. "
+              "Type 'quit' to exit.")
     while True:
         try:
             text = input("\nyou> ").strip()

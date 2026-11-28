@@ -24,7 +24,7 @@ Or install by hand:
 pip install -r requirements.txt
 ```
 
-`genanki` is only needed to write `.apkg` files, and `anthropic` and `openai` are only needed for [chat mode](#chat-mode-let-an-ai-pick-the-words). If you only use `--tsv`, `requests` is enough.
+`genanki` is only needed to write `.apkg` files, and `anthropic`, `openai`, `questionary` and `rich` are only needed for [chat mode](#chat-mode-let-an-ai-pick-the-words). If you only use `--tsv`, `requests` is enough.
 
 ## Quick start
 
@@ -99,14 +99,21 @@ This matters for words that exist in more than one language. Without `--lang fr`
 | OpenAI | `OPENAI_API_KEY` | [platform.openai.com](https://platform.openai.com/api-keys) | `gpt-5` |
 | Gemini | `GEMINI_API_KEY` | [aistudio.google.com](https://aistudio.google.com/apikey) | `gemini-3.5-flash` |
 
-Start the chat and paste your key when asked:
+Start the chat:
 
-```
-python chat.py
-Paste your API key (Claude, OpenAI or Gemini):
+```sh
+python run.py chat.py      # or: python chat.py
 ```
 
-The key stays hidden while you paste it. The script works out the provider from how the key starts:
+In a terminal, you choose everything with arrow-key menus. Use ↑/↓ and Enter to choose, and ← to go back to the previous menu:
+
+1. **Mode:** look words up online on Wiktionary, or offline in your `wiktionary.db` (see [offline mode](#offline-mode)). Offline is greyed out until the database exists.
+2. **Provider:** Claude, OpenAI, Gemini or a local model. The menu shows which providers already have a key set in the environment.
+3. **Model:** only for local models. You pick from the models your server has installed.
+
+Then paste your API key if one is needed. It stays hidden while you paste it. The chat opens with the Anki logo and a summary of your choices.
+
+Options given on the command line skip their menu: `--offline` skips the mode menu, `--provider` the provider menu and `--model` the model menu. `--no-menu` turns the menus off and uses plain prompts, which also happens automatically when the input isn't a terminal (for example when it's piped). Without a provider menu, the script works out the provider from how the key starts:
 
 - `sk-ant-` is Claude.
 - Any other `sk-` is OpenAI.

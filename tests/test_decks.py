@@ -121,7 +121,7 @@ class ChatLoopTests(unittest.TestCase):
         env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
         with patch.object(chat, "cards", {}), patch.object(chat, "unsaved", False), \
                 patch.dict(os.environ, env, clear=True), \
-                patch("sys.argv", ["chat.py"]), \
+                patch("sys.argv", ["chat.py", "--no-menu"]), \
                 patch("builtins.input", side_effect=[*inputs, EOFError]), \
                 patch.object(chat, "make_client", return_value=(anthropic, None, run_turn)), \
                 patch.object(chat, "check_key", return_value=None), \
