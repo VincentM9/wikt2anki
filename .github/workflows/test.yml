@@ -1,0 +1,70 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.13"]
+    defaults:
+      run:
+        shell: bash  # Git Bash on Windows, so every step is the same on all systems
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: First run creates .venv and installs requirements
+        run: |
+          python run.py 2>&1 | tee setup.log
+          grep -q "Creating virtual environment" setup.log
+          grep -q "Installing requirements" setup.log
+
+      - name: The environment's Python is where run.py expects it
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            test -f .venv/Scripts/python.exe
+          else
+            test -x .venv/bin/python
+          fi
+
+      - name: Second run skips setup
+        run: |
+          python run.py 2>&1 | tee again.log
+          ! grep -q -e "Creating virtual environment" -e "Installing requirements" again.log
+
+      - name: Unit tests
+        run: python run.py -m unittest discover tests -v
+
+      - name: Scripts start
+        run: |
+          python run.py chat.py --help
+          python run.py make_deck.py --help
+          python run.py offline.py --help
+
+      - name: Exit codes are passed through
+        run: |
+          set +e
+          python run.py -c "import sys; sys.exit(3)"
+          code=$?
+          set -e
+          echo "exit code: $code"
+          test "$code" -eq 3
+
+      - name: Changing requirements.txt triggers a reinstall
+        run: |
+          sleep 1
+          touch requirements.txt
+          python run.py 2>&1 | tee reinstall.log
+          grep -q "Installing requirements" reinstall.log

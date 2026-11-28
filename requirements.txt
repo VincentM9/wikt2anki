@@ -2,3 +2,5 @@ requests
 genanki
 anthropic
 openai
+questionary
+rich
