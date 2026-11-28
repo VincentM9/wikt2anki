@@ -19,6 +19,7 @@ import os
 import sqlite3
 import sys
 import time
+from contextlib import closing
 
 DEFAULT_DB = "wiktionary.db"
 MAX_EXAMPLES = 2
@@ -62,7 +63,11 @@ def compact_senses(senses):
 
 def build(dump_path, db_path=DEFAULT_DB, langs=None):
     """Read a wiktextract .jsonl(.gz) file and store the entries for `langs` (all if None)."""
-    db = sqlite3.connect(db_path)
+    with closing(sqlite3.connect(db_path)) as db, db:
+        return _build(db, dump_path, langs)
+
+
+def _build(db, dump_path, langs):
     db.execute("CREATE TABLE IF NOT EXISTS entries "
                "(word TEXT, word_lower TEXT, lang_code TEXT, pos TEXT, senses TEXT)")
     if langs:
@@ -72,9 +77,6 @@ def build(dump_path, db_path=DEFAULT_DB, langs=None):
     # Indexes are much faster to create once at the end than to update on every insert.
     db.execute("DROP INDEX IF EXISTS by_word")
     db.execute("DROP INDEX IF EXISTS by_word_lower")
-    # Cheap text check before parsing; lang_code also appears inside translations, so recheck after.
-    needles = [f'"lang_code": "{l}"' for l in langs] if langs else None
-
     raw = open(dump_path, "rb")
     f = gzip.open(raw, "rt", encoding="utf-8") if dump_path.endswith(".gz") else \
         io.TextIOWrapper(raw, encoding="utf-8")
@@ -82,15 +84,14 @@ def build(dump_path, db_path=DEFAULT_DB, langs=None):
     start = last = time.time()
     lines = kept = 0
     rows = []
-    with f:
+    included = set()
+    with raw, f:
         for line in f:
             lines += 1
             if time.time() - last > 5:
                 last = time.time()
                 print(f"\r  {raw.tell() / total:6.1%} read, {kept:,} entries kept, "
                       f"{last - start:.0f}s", end="", flush=True)
-            if needles and not any(n in line for n in needles):
-                continue
             d = json.loads(line)
             if "word" not in d or "senses" not in d:
                 continue  # redirects and other non-entry pages
@@ -103,18 +104,20 @@ def build(dump_path, db_path=DEFAULT_DB, langs=None):
             rows.append((word, word.lower(), d.get("lang_code"), pos_name(d.get("pos", "")),
                          json.dumps(senses, ensure_ascii=False)))
             kept += 1
+            included.add(d.get("lang_code"))
             if len(rows) >= 10000:
                 db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?)", rows)
                 rows.clear()
+    if not kept or (langs and set(langs) - included):
+        missing = ", ".join(sorted(set(langs or ()) - included)) or "any language"
+        raise ValueError(f"No usable entries for {missing}; database not updated.")
     db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?)", rows)
     print(f"\r  100.0% read, {kept:,} entries kept, {time.time() - start:.0f}s. Indexing...",
           flush=True)
     db.execute("CREATE INDEX by_word ON entries (lang_code, word)")
     db.execute("CREATE INDEX by_word_lower ON entries (lang_code, word_lower)")
-    db.commit()
     counts = db.execute("SELECT lang_code, COUNT(*) FROM entries GROUP BY lang_code "
                         "ORDER BY COUNT(*) DESC LIMIT 10").fetchall()
-    db.close()
     return kept, counts
 
 
@@ -170,7 +173,10 @@ def main():
         if not args.lang:
             print("No --lang given: including every language. This takes much longer and makes "
                   "a much bigger database.", file=sys.stderr)
-        kept, counts = build(args.dump, args.db, args.lang)
+        try:
+            kept, counts = build(args.dump, args.db, args.lang)
+        except ValueError as e:
+            sys.exit(str(e))
         print(f"Saved {kept:,} entries to {args.db}: "
               + ", ".join(f"{code} {n:,}" for code, n in counts))
     else:

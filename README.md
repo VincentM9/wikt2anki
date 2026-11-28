@@ -6,7 +6,7 @@ Each card has the word on the front. On the back are its definitions, grouped by
 
 ## Setup
 
-You need Python 3.7 or newer.
+Use Python 3.10 or newer for the full installation, including chat mode.
 
 ```sh
 pip install -r requirements.txt
@@ -21,6 +21,8 @@ python make_deck.py hello world serendipity
 ```
 
 This writes `wiktionary.apkg`. To use it, double-click the file or use **File > Import** in Anki. The cards go into a deck called "Wiktionary Vocabulary".
+
+The bundled `top_1000_english.apkg` sample contains 716 notes, despite its filename.
 
 ## Usage
 
@@ -60,6 +62,7 @@ You can give words on the command line and `--file` together.
 | `-n`, `--max-defs` | `3` | Maximum number of definitions per word |
 | `--no-examples` | off | Leave out usage examples |
 | `--reverse` | off | Also make definition → word cards (`.apkg` only) |
+| `--legacy-guid-lang` | `en` | Language that uses the older note IDs when updating an existing `.apkg` deck (also available in chat mode) |
 | `--delay` | `0.5` | Seconds to wait between requests |
 | `--wiki` | `en` | Which Wiktionary to query. Only `en` works at present (see [Limitations](#limitations)) |
 | `--offline [DB]` | off | Look words up in a local database instead of online (see [Offline mode](#offline-mode)). `DB` defaults to `wiktionary.db` |
@@ -141,9 +144,9 @@ The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the
 
 You can look words up without internet access, using a copy of Wiktionary from [kaikki.org](https://kaikki.org/). Kaikki publishes Wiktionary already converted to JSON.
 
-**1. Download the data.** Choose one:
+**1. Download the data.** Choose one of these English Wiktionary extracts (the definitions are in English):
 
-- **One language (recommended):** go to the language's page and download the `.jsonl.gz` file. For example, the [French page](https://kaikki.org/dictionary/French/) has a file of about 60 MB.
+- **One language:** download the compressed [English vocabulary](https://kaikki.org/dictionary/English/kaikki.org-dictionary-English.jsonl.gz) or [French vocabulary](https://kaikki.org/dictionary/French/kaikki.org-dictionary-French.jsonl.gz) file. Kaikki marks these single-language exports as deprecated; if unavailable, use the all-language extract below.
 - **Every language:** download `raw-wiktextract-data.jsonl.gz` (about 3 GB) from the [raw data page](https://kaikki.org/dictionary/rawdata.html).
 
 **2. Build the lookup database.** You only do this once:
@@ -152,7 +155,9 @@ You can look words up without internet access, using a copy of Wiktionary from [
 python offline.py build raw-wiktextract-data.jsonl.gz --lang fr --lang en
 ```
 
-This writes `wiktionary.db`, keeping only the languages you list. Reading the 3 GB file takes several minutes, and a single-language file is much quicker. If you leave out `--lang`, every language is included, which is much slower and makes a much bigger database. To add a language later, run the build again with only that `--lang`. Languages already in the database are kept.
+For a single-language file, specify only its language, e.g. `python offline.py build kaikki.org-dictionary-French.jsonl.gz --lang fr`. A filtered rebuild replaces the requested languages only. If any requested language has no usable entries or the input cannot be read completely, the rebuild fails and the previous entries are kept.
+
+This writes `wiktionary.db`. To add a language later, run the build again with only that `--lang`. Without `--lang`, the download replaces the entire database. Reading the 3 GB all-language extract takes several minutes; a single-language file is quicker.
 
 **3. Use `--offline`:**
 
@@ -186,7 +191,7 @@ The "Not found" list at the end includes words that have no entry in the chosen 
 
 ### Re-importing
 
-Note IDs come from the deck name and the word. If you run the script again with the same `--deck` and import the result, Anki updates the existing cards and doesn't create duplicates. This means you can keep adding to a word list and regenerate the whole deck.
+Note IDs distinguish the deck, word and language. With the same deck name and options, you can regenerate and re-import a package without duplicating notes. English keeps the older word-only IDs by default. **If you previously imported a non-English deck**, pass `--legacy-guid-lang fr` (or its original language) on every export for that deck, including in chat mode. This lets Anki match your old notes and preserve their review history. Older IDs did not distinguish different languages for the same spelling; only one language can inherit those IDs in a given deck.
 
 Running with and without `--reverse` uses two different note types. Pick one setting for each deck and keep using it.
 
@@ -194,6 +199,8 @@ Running with and without `--reverse` uses two different note types. Pick one set
 
 - **`.apkg`** (the default) includes the note type, its styling and the deck. Importing it is a single step.
 - **`--tsv`** writes plain text with three columns: Word, Definition (as HTML) and Source. Use it if you want to map the columns onto your own note type when you import. Anki 2.1.54 and later read the header lines in the file and set the separator and HTML options for you.
+
+For same-spelling words in multiple languages, use `.apkg` for repeat imports. TSV has no note IDs: select **Duplicate** for existing notes when importing a new multilingual TSV to keep both entries.
 
 ## Limitations
 

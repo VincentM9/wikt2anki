@@ -51,8 +51,9 @@ is not found or its definitions don't match what the user meant, try a better wo
 say so. Keep replies short: this is a terminal chat. Save the deck only when the user \
 asks you to."""
 
-# Cards collected so far, keyed by word: (back_html, source_url, lang).
+# Cards collected so far: (word, language) -> (back_html, source_url).
 cards = {}
+legacy_guid_lang = "en"
 unsaved = False  # cards changed since the last save
 session = requests.Session()
 offline_db = None  # set by --offline: look words up locally instead
@@ -87,7 +88,7 @@ def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3) -> str:
             continue
         if defs:
             source = f"https://en.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
-            cards[word] = (format_back(defs), source, lang)
+            cards[word, lang] = (format_back(defs), source)
             unsaved = True
             summary = "; ".join(f"({pos}) {d}" for pos, d, _ in defs)
             lines.append(f"{word}: added. {summary}")
@@ -102,19 +103,30 @@ def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3) -> str:
 
 
 @beta_tool
-def remove_words(words: list[str]) -> str:
+def remove_words(words: list[str], lang: str = "") -> str:
     """Remove words from the deck.
 
     Args:
         words: The words to remove, spelled as they were added.
+        lang: Language code, required if a word is present in more than one language.
     """
     global unsaved
-    removed = [w for w in words if cards.pop(w, None)]
+    removed, missing, ambiguous = [], [], []
+    for word in dict.fromkeys(words):
+        matches = [key for key in cards if key[0] == word and (not lang or key[1] == lang)]
+        if len(matches) == 1:
+            del cards[matches[0]]
+            removed.append(word)
+        elif matches:
+            ambiguous.append(word)
+        else:
+            missing.append(word)
     unsaved = unsaved or bool(removed)
-    missing = [w for w in words if w not in removed]
     result = f"Removed: {', '.join(removed) or 'nothing'}. Deck now has {len(cards)} word(s)."
     if missing:
         result += f" Not in the deck: {', '.join(missing)}."
+    if ambiguous:
+        result += f" Specify a language for: {', '.join(ambiguous)}."
     return result
 
 
@@ -123,7 +135,7 @@ def list_words() -> str:
     """List the words currently in the deck, with their language codes."""
     if not cards:
         return "The deck is empty."
-    return f"{len(cards)} word(s): " + ", ".join(f"{w} ({c[2]})" for w, c in cards.items())
+    return f"{len(cards)} word(s): " + ", ".join(f"{w} ({lang})" for w, lang in cards)
 
 
 @beta_tool
@@ -140,11 +152,11 @@ def save_deck(deck_name: str = "Wiktionary Vocabulary", filename: str = "wiktion
     if not cards:
         return "Not saved: the deck is empty."
     filename = os.path.basename(filename)  # never write outside the current folder
-    rows = [(word, back, source) for word, (back, source, _) in cards.items()]
+    rows = [(word, back, source, lang) for (word, lang), (back, source) in cards.items()]
     if filename.endswith(".tsv"):
         write_tsv(rows, filename)
     elif filename.endswith(".apkg"):
-        write_apkg(rows, deck_name, filename, reverse)
+        write_apkg(rows, deck_name, filename, reverse, legacy_guid_lang)
     else:
         return "Not saved: the file name must end in .apkg or .tsv."
     unsaved = False
@@ -272,10 +284,14 @@ def main():
     p.add_argument("--provider", choices=PROVIDERS,
                    help="which AI to use (default: worked out from the API key)")
     p.add_argument("--model", help="model name (default depends on the provider)")
+    p.add_argument("--legacy-guid-lang", default="en",
+                   help="language that keeps pre-multilingual note IDs for this deck (default: en)")
     p.add_argument("--offline", nargs="?", const="wiktionary.db", metavar="DB",
                    help="look words up in a database built by offline.py instead of online "
                         "Wiktionary (default DB: wiktionary.db). The AI itself still needs internet.")
     args = p.parse_args()
+    global legacy_guid_lang
+    legacy_guid_lang = args.legacy_guid_lang
     if args.offline:
         if not os.path.exists(args.offline):
             p.error(f"{args.offline} not found. Build it first: "
