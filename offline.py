@@ -61,13 +61,21 @@ def compact_senses(senses):
     return out
 
 
-def build(dump_path, db_path=DEFAULT_DB, langs=None):
-    """Read a wiktextract .jsonl(.gz) file and store the entries for `langs` (all if None)."""
+_languages = {}  # db_path -> language codes, see languages()
+
+
+def build(dump_path, db_path=DEFAULT_DB, langs=None, progress=None):
+    """Read a wiktextract .jsonl(.gz) file and store the entries for `langs` (all if None).
+
+    `progress(fraction_read, entries_kept)` is called regularly if given; otherwise
+    progress is printed.
+    """
+    _languages.pop(db_path, None)  # the set of languages may change
     with closing(sqlite3.connect(db_path)) as db, db:
-        return _build(db, dump_path, langs)
+        return _build(db, dump_path, langs, progress)
 
 
-def _build(db, dump_path, langs):
+def _build(db, dump_path, langs, progress=None):
     db.execute("CREATE TABLE IF NOT EXISTS entries "
                "(word TEXT, word_lower TEXT, lang_code TEXT, pos TEXT, senses TEXT)")
     if langs:
@@ -88,7 +96,9 @@ def _build(db, dump_path, langs):
     with raw, f:
         for line in f:
             lines += 1
-            if time.time() - last > 5:
+            if progress and lines % 2000 == 0:
+                progress(raw.tell() / total, kept)
+            elif not progress and time.time() - last > 5:
                 last = time.time()
                 print(f"\r  {raw.tell() / total:6.1%} read, {kept:,} entries kept, "
                       f"{last - start:.0f}s", end="", flush=True)
@@ -112,8 +122,11 @@ def _build(db, dump_path, langs):
         missing = ", ".join(sorted(set(langs or ()) - included)) or "any language"
         raise ValueError(f"No usable entries for {missing}; database not updated.")
     db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?)", rows)
-    print(f"\r  100.0% read, {kept:,} entries kept, {time.time() - start:.0f}s. Indexing...",
-          flush=True)
+    if progress:
+        progress(1.0, kept)
+    else:
+        print(f"\r  100.0% read, {kept:,} entries kept, {time.time() - start:.0f}s. "
+              "Indexing...", flush=True)
     db.execute("CREATE INDEX by_word ON entries (lang_code, word)")
     db.execute("CREATE INDEX by_word_lower ON entries (lang_code, word_lower)")
     counts = db.execute("SELECT lang_code, COUNT(*) FROM entries GROUP BY lang_code "
@@ -132,6 +145,28 @@ def connect(db_path=DEFAULT_DB):
         # check_same_thread=False: the chat's tool runner may call lookups from another thread.
         _connections[db_path] = sqlite3.connect(db_path, check_same_thread=False)
     return _connections[db_path]
+
+
+LANGUAGE_NAMES = {
+    "ar": "Arabic", "de": "German", "el": "Greek", "en": "English", "es": "Spanish",
+    "fi": "Finnish", "fr": "French", "he": "Hebrew", "hi": "Hindi", "it": "Italian",
+    "ja": "Japanese", "ko": "Korean", "la": "Latin", "nl": "Dutch", "pl": "Polish",
+    "pt": "Portuguese", "ru": "Russian", "sv": "Swedish", "tr": "Turkish", "uk": "Ukrainian",
+    "vi": "Vietnamese", "zh": "Chinese",
+}
+
+
+def language_name(code):
+    return LANGUAGE_NAMES.get(code, code)
+
+
+
+def languages(db_path=DEFAULT_DB):
+    """Language codes in the database, e.g. ["en", "fr"]. Cached per database."""
+    if db_path not in _languages:
+        rows = connect(db_path).execute("SELECT DISTINCT lang_code FROM entries").fetchall()
+        _languages[db_path] = sorted(code for (code,) in rows)
+    return _languages[db_path]
 
 
 def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAULT_DB):
@@ -167,7 +202,29 @@ def main():
     q.add_argument("-l", "--lang", default="en")
     q.add_argument("-n", "--max-defs", type=int, default=5)
     q.add_argument("--db", default=DEFAULT_DB)
+    s = sub.add_parser("languages", help="show downloaded languages and whether kaikki.org "
+                                         "has newer data")
+    d = sub.add_parser("download", help="download languages from kaikki.org and add them, "
+                                        "e.g. download es Galician")
+    d.add_argument("languages", nargs="+", help="language codes or names")
+    u = sub.add_parser("update", help="update downloaded languages (all by default), or "
+                                      "'update app' to update wikt2anki from GitHub")
+    u.add_argument("languages", nargs="*", help="language codes or names, or 'app'")
+    for cmd in (s, d, u):
+        cmd.add_argument("--db", default=DEFAULT_DB)
     args = p.parse_args()
+
+    if args.command in ("languages", "download", "update"):
+        import updates  # needs rich, which only these commands use
+        if args.command == "languages":
+            updates.show_languages(args.db)
+        elif args.command == "download":
+            updates.download_languages(args.languages, args.db)
+        elif args.languages == ["app"]:
+            updates.update_app()
+        else:
+            updates.update_languages(args.languages, args.db)
+        return
 
     if args.command == "build":
         if not args.lang:
