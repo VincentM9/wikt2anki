@@ -8,6 +8,18 @@ Each card has the word on the front. On the back are its definitions, grouped by
 
 Use Python 3.10 or newer for the full installation, including chat mode.
 
+The easiest way is `run.py`, which works on Linux, macOS and Windows. The first time you use it, it creates a virtual environment in `.venv` and installs everything. After that it runs whatever you ask with that environment, so you never have to activate it:
+
+```sh
+python run.py chat.py --provider local
+python run.py make_deck.py hello world serendipity
+python run.py -m unittest discover tests
+```
+
+On Linux and macOS, use `python3` if `python` isn't found. If `requirements.txt` changes, `run.py` reinstalls the packages automatically. If creating the environment fails on Debian, Ubuntu or Mint, run `sudo apt install python3-venv` first.
+
+Or install by hand:
+
 ```sh
 pip install -r requirements.txt
 ```
@@ -115,18 +127,6 @@ python chat.py --provider gemini
 python chat.py --provider openai --model gpt-5-mini
 ```
 
-Here is a real session with Gemini:
-
-```
-you> 4 French words for fruit, beginner level
-  pomme: 3 definition(s)
-  banane: 3 definition(s)
-  orange: 3 definition(s)
-  fraise: 3 definition(s)
-
-ai> I've added 4 beginner-level French words for fruit to your deck: ...
-
-you> remove one of them, then save as fruit.apkg with deck name "Fruit test"
 ### Local models (no API key)
 
 You can also run a model on your own computer through any OpenAI-compatible server, such as [Ollama](https://ollama.com), llama.cpp, LM Studio or Foundry Local. Nothing is sent to an AI company and there's no usage cost:
@@ -140,6 +140,18 @@ python chat.py --provider local --base-url http://localhost:8080/v1 --model my-m
 
 `--base-url` defaults to Ollama's address, `http://localhost:11434/v1`. If the server doesn't list the model you asked for, the script warns you and shows which models it has. Small models are less reliable at choosing and calling the lookup tools than the cloud providers.
 
+Here is a real session with Gemini:
+
+```
+you> 4 French words for fruit, beginner level
+  pomme: 3 definition(s)
+  banane: 3 definition(s)
+  orange: 3 definition(s)
+  fraise: 3 definition(s)
+
+ai> I've added 4 beginner-level French words for fruit to your deck: ...
+
+you> remove one of them, then save as fruit.apkg with deck name "Fruit test"
   saved 3 card(s) to C:\Users\you\fruit.apkg
 
 ai> I've removed fraise and saved the remaining 3 words (pomme, banane, orange) ...

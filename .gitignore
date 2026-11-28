@@ -4,3 +4,4 @@ __pycache__/
 *.jsonl
 *.jsonl.gz
 *.db
+.venv/
