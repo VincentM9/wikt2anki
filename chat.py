@@ -4,12 +4,14 @@
 Ask for words in plain language ("20 French kitchen words", "the hard words in this
 paragraph: ...") and the AI picks them, looks them up with make_deck.py, and saves the deck.
 Works with Claude, OpenAI or Gemini: paste your API key at startup and the script works
-out which provider it belongs to.
+out which provider it belongs to. It can also use a local model through any
+OpenAI-compatible server (Ollama, llama.cpp, LM Studio, ...), with no API key.
 
 Usage:
     python chat.py                       # asks for a key, unless one is set in the environment
     python chat.py --provider gemini
     python chat.py --provider openai --model gpt-5
+    python chat.py --provider local --model gemma4:e4b   # Ollama on this computer
 
 Requires: pip install anthropic openai requests genanki, and an API key. Setting
 ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY skips the prompt.
@@ -37,7 +39,9 @@ PROVIDERS = {
     "claude": ("ANTHROPIC_API_KEY", "claude-opus-5-5"),
     "openai": ("OPENAI_API_KEY", "gpt-5"),
     "gemini": ("GEMINI_API_KEY", "gemini-3.5-flash"),
+    "local": (None, "gemma4:e4b"),  # no key: any OpenAI-compatible server, see --base-url
 }
+LOCAL_BASE_URL = "http://localhost:11434/v1"  # Ollama's default
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 SYSTEM = """You help the user build Anki flashcard decks of vocabulary.
 
@@ -240,10 +244,15 @@ def run_turn_openai(client, model, messages):
             messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
 
 
-def make_client(provider, key):
+def make_client(provider, key, base_url=None):
     if provider == "claude":
         return anthropic, anthropic.Anthropic(api_key=key), run_turn_claude
     import openai
+    if provider == "local":
+        # Local servers ignore the key, but the client requires one. Models running on a
+        # CPU or NPU can be slow, so allow more time per request.
+        client = openai.OpenAI(api_key="local", base_url=base_url or LOCAL_BASE_URL, timeout=600)
+        return openai, client, run_turn_openai
     base_url = GEMINI_BASE_URL if provider == "gemini" else None
     return openai, openai.OpenAI(api_key=key, base_url=base_url, timeout=120), run_turn_openai
 
@@ -277,7 +286,7 @@ def ask_for_provider():
         except (EOFError, KeyboardInterrupt):
             print()
             sys.exit(1)
-        if answer.strip().lower() in PROVIDERS:
+        if answer.strip().lower() in ("claude", "openai", "gemini"):
             return answer.strip().lower()
 
 
@@ -291,8 +300,23 @@ def check_key(api, client):
             detail = detail.replace(client.api_key, "[REDACTED]")
         return f"API check failed (HTTP {e.status_code}): {detail}"
     except api.APIConnectionError:
+        if client.api_key == "local":
+            sys.exit(f"Couldn't reach the local model server at {client.base_url}. "
+                     "Is it running? (For Ollama: ollama serve)")
         sys.exit("Couldn't reach the API. Check your internet connection.")
     return None
+
+
+def check_local_model(client, model):
+    """Warn if the local server doesn't list `model`. Some servers accept any name, so don't stop."""
+    try:
+        available = [m.id for m in client.models.list()]
+    except Exception:
+        return
+    names = set(available) | {name.removesuffix(":latest") for name in available}
+    if available and model not in names:
+        print(f"Warning: the server doesn't list '{model}'. Available: {', '.join(available)}")
+        print(f"(For Ollama, download it with: ollama pull {model})")
 
 
 def main():
@@ -300,12 +324,17 @@ def main():
     p.add_argument("--provider", choices=PROVIDERS,
                    help="which AI to use (default: worked out from the API key)")
     p.add_argument("--model", help="model name (default depends on the provider)")
+    p.add_argument("--base-url", metavar="URL",
+                   help=f"server address for --provider local (default: {LOCAL_BASE_URL})")
     p.add_argument("--legacy-guid-lang", default="en",
                    help="language that keeps pre-multilingual note IDs for this deck (default: en)")
     p.add_argument("--offline", nargs="?", const="wiktionary.db", metavar="DB",
                    help="look words up in a database built by offline.py instead of online "
-                        "Wiktionary (default DB: wiktionary.db). The AI itself still needs internet.")
+                        "Wiktionary (default DB: wiktionary.db). The AI still needs internet "
+                        "unless you use --provider local.")
     args = p.parse_args()
+    if args.base_url and args.provider != "local":
+        p.error("--base-url only works with --provider local")
     global legacy_guid_lang
     legacy_guid_lang = args.legacy_guid_lang
     if args.offline:
@@ -318,13 +347,17 @@ def main():
     # A key already set in the environment skips the prompt.
     provider, key = args.provider, None
     for name, (env, _) in PROVIDERS.items():
-        if provider in (None, name) and os.environ.get(env):
+        if env and provider in (None, name) and os.environ.get(env):
             provider, key = name, os.environ[env]
             print(f"Using the API key in {env}.")
             break
     from_env = key is not None
 
     while True:
+        if provider == "local":
+            api, client, run_turn = make_client(provider, None, args.base_url)
+            check_key(api, client)  # exits if the server can't be reached
+            break
         if key is None:
             key = ask_for_key()
             if not key:
@@ -341,6 +374,8 @@ def main():
         key, provider = None, args.provider
 
     model = args.model or PROVIDERS[provider][1]
+    if provider == "local":
+        check_local_model(client, model)
     messages = []
     interrupted_changes = False
     recent_saves.clear()
@@ -389,7 +424,10 @@ def main():
         except api.APIStatusError as e:
             print(f"\nAPI error ({e.status_code}): {e.message}")
         except api.APIConnectionError:
-            print("\nCouldn't reach the API. Check your internet connection.")
+            if provider == "local":
+                print(f"\nCouldn't reach the local model server at {client.base_url}. Is it running?")
+            else:
+                print("\nCouldn't reach the API. Check your internet connection.")
         except Exception as e:  # keep the session (and the unsaved deck) alive on any other error
             print(f"\nUnexpected error: {type(e).__name__}: {e}")
             if cards:

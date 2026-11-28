@@ -127,6 +127,19 @@ you> 4 French words for fruit, beginner level
 ai> I've added 4 beginner-level French words for fruit to your deck: ...
 
 you> remove one of them, then save as fruit.apkg with deck name "Fruit test"
+### Local models (no API key)
+
+You can also run a model on your own computer through any OpenAI-compatible server, such as [Ollama](https://ollama.com), llama.cpp, LM Studio or Foundry Local. Nothing is sent to an AI company and there's no usage cost:
+
+```sh
+ollama pull gemma4:e4b
+python chat.py --provider local --model gemma4:e4b
+python chat.py --provider local --model gemma4:e4b --offline     # no internet needed at all
+python chat.py --provider local --base-url http://localhost:8080/v1 --model my-model   # other servers
+```
+
+`--base-url` defaults to Ollama's address, `http://localhost:11434/v1`. If the server doesn't list the model you asked for, the script warns you and shows which models it has. Small models are less reliable at choosing and calling the lookup tools than the cloud providers.
+
   saved 3 card(s) to C:\Users\you\fruit.apkg
 
 ai> I've removed fraise and saved the remaining 3 words (pomme, banane, orange) ...
@@ -164,7 +177,8 @@ This writes `wiktionary.db`. To add a language later, run the build again with o
 ```sh
 python offline.py lookup pomme --lang fr                          # quick check
 python make_deck.py chat pomme maison --lang fr --offline
-python chat.py --offline                                          # the AI itself still needs internet
+python chat.py --offline                                          # the AI still needs internet,
+python chat.py --offline --provider local                         # unless you use a local model
 ```
 
 Offline cards are a little different from online ones:
