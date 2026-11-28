@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
+import anthropic
 import genanki
 
 import chat
@@ -103,3 +104,74 @@ class DeckTests(unittest.TestCase):
             chat.remove_words.call({"words": ["chat"]})
             self.assertTrue(chat.unsaved)
             self.assertEqual(chat.list_words.call({}), "The deck is empty.")
+
+
+class ChatLoopTests(unittest.TestCase):
+    """chat.main() survives failed turns and tells the AI about deck changes it missed."""
+
+    def run_chat(self, inputs, turns):
+        """Run main() with scripted user input; `turns` are fake run_turn functions, one per message."""
+        seen = []  # copies of the history each turn was sent
+        turns = iter(turns)
+
+        def run_turn(client, model, messages):
+            seen.append([dict(m) for m in messages])
+            next(turns)(messages)
+
+        env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
+        with patch.object(chat, "cards", {}), patch.object(chat, "unsaved", False), \
+                patch.dict(os.environ, env, clear=True), \
+                patch("sys.argv", ["chat.py"]), \
+                patch("builtins.input", side_effect=[*inputs, EOFError]), \
+                patch.object(chat, "make_client", return_value=(anthropic, None, run_turn)), \
+                patch.object(chat, "check_key", return_value=None), \
+                patch("builtins.print"):
+            chat.main()
+            return seen, dict(chat.cards)
+
+    @staticmethod
+    def add_card_then(exc):
+        def turn(messages):
+            chat.cards["chat", "fr"] = ("<ol><li>cat</li></ol>", "src")
+            messages.append({"role": "assistant", "content": "partial"})
+            raise exc
+        return turn
+
+    @staticmethod
+    def reply(messages):
+        messages.append({"role": "assistant", "content": "ok"})
+
+    def test_unexpected_error_keeps_session_and_cards(self):
+        seen, cards = self.run_chat(
+            ["add chat", "next", "again"],
+            [self.add_card_then(RuntimeError("disk full")), self.reply, self.reply])
+        self.assertEqual(len(seen), 3)  # the session went on after the error
+        self.assertIn(("chat", "fr"), cards)
+        # The failed turn was dropped, and the next message reports the deck to the AI.
+        self.assertEqual(len(seen[1]), 1)
+        self.assertIn("interrupted", seen[1][0]["content"])
+        self.assertIn("chat (fr)", seen[1][0]["content"])
+        self.assertTrue(seen[1][0]["content"].endswith("next"))
+        # The note is sent only once.
+        self.assertEqual(seen[2][-1]["content"], "again")
+
+    def test_keyboard_interrupt_mid_turn_reports_deck(self):
+        seen, cards = self.run_chat(
+            ["add chat", "next"], [self.add_card_then(KeyboardInterrupt()), self.reply])
+        self.assertIn(("chat", "fr"), cards)
+        self.assertIn("chat (fr)", seen[1][0]["content"])
+
+    def test_failed_turn_without_deck_changes_adds_no_note(self):
+        def fail(messages):
+            raise RuntimeError("boom")
+        seen, _ = self.run_chat(["hi", "next"], [fail, self.reply])
+        self.assertEqual(seen[1], [{"role": "user", "content": "next"}])
+
+    def test_note_survives_two_failures_in_a_row(self):
+        def fail(messages):
+            raise RuntimeError("boom")
+        seen, _ = self.run_chat(
+            ["add chat", "retry", "next"],
+            [self.add_card_then(RuntimeError("x")), fail, self.reply])
+        self.assertIn("chat (fr)", seen[2][0]["content"])
+        self.assertTrue(seen[2][0]["content"].endswith("next"))
