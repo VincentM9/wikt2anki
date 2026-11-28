@@ -326,6 +326,7 @@ def main():
 
     model = args.model or PROVIDERS[provider][1]
     messages = []
+    deck_note = None  # tells the AI about deck changes from a turn that was dropped
     print(f"Using {provider} ({model}). Tell me what words you want flashcards for. "
           "Type 'quit' to exit.")
     while True:
@@ -340,7 +341,9 @@ def main():
             break
 
         turn_start = len(messages)
-        messages.append({"role": "user", "content": text})
+        cards_before = dict(cards)
+        content = f"{deck_note}\n\n{text}" if deck_note else text
+        messages.append({"role": "user", "content": content})
         try:
             run_turn(client, model, messages)
         except KeyboardInterrupt:
@@ -356,10 +359,20 @@ def main():
             print(f"\nAPI error ({e.status_code}): {e.message}")
         except api.APIConnectionError:
             print("\nCouldn't reach the API. Check your internet connection.")
+        except Exception as e:  # keep the session (and the unsaved deck) alive on any other error
+            print(f"\nUnexpected error: {type(e).__name__}: {e}")
+            if cards:
+                print(f"Your {len(cards)} collected word(s) are kept. Ask to save the deck to be safe.")
         else:
+            deck_note = None
             continue
         # The turn failed part-way: drop it so the history stays valid for the next one.
         del messages[turn_start:]
+        # Lookups or removals that ran before the failure are kept in `cards`, but the AI
+        # no longer sees them in the history, so tell it the current deck on the next turn.
+        if cards != cards_before or deck_note:
+            deck_note = ("[Note: my previous request was interrupted, but the deck was changed "
+                         f"before that. Current deck: {list_words.call({})}]")
 
     if unsaved:
         print(f"Note: the deck's last changes weren't saved ({len(cards)} word(s) collected).")
