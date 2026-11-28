@@ -36,8 +36,6 @@ python make_deck.py hello world serendipity
 
 This writes `wiktionary.apkg`. To use it, double-click the file or use **File > Import** in Anki. The cards go into a deck called "Wiktionary Vocabulary".
 
-The bundled `top_1000_english.apkg` sample contains 716 notes, despite its filename.
-
 ## Usage
 
 ```sh
