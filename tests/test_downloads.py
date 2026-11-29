@@ -2,17 +2,16 @@ import gzip
 import io
 import json
 import os
-import subprocess
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace as NS
 from unittest.mock import patch
 
 from rich.console import Console
 
-import offline
-import updates
+from wikt2anki.dictionary import downloads, offline
 
 
 def kaikki_file(path, lang="es", words=("hola", "perro")):
@@ -29,7 +28,7 @@ class FakeReply:
 
     def raise_for_status(self):
         if self.status_code >= 400:
-            raise updates.requests.HTTPError(str(self.status_code))
+            raise downloads.requests.HTTPError(str(self.status_code))
 
     def iter_content(self, size):
         for i in range(0, len(self.body), size):
@@ -43,14 +42,14 @@ class FakeReply:
 
 
 class FakeKaikki:
-    """Stands in for updates.http: one file per language name, with a Last-Modified date."""
+    """Stands in for downloads.http: one file per language name, with a Last-Modified date."""
 
     def __init__(self):
         self.files = {}  # name -> (bytes, date)
         self.downloads = []
 
     def publish(self, name, body, date):
-        self.files[updates.kaikki_url(name)] = (body, date)
+        self.files[downloads.kaikki_url(name)] = (body, date)
 
     def head(self, url, **kwargs):
         if url not in self.files:
@@ -72,13 +71,13 @@ class LanguageDataTests(unittest.TestCase):
         self.root = Path(temp.name)
         self.db = str(self.root / "wiktionary.db")
         previous = os.getcwd()
-        os.chdir(self.root)  # downloads go to the current folder
+        os.chdir(self.root)
         self.addCleanup(os.chdir, previous)
         self.kaikki = FakeKaikki()
         self.output = io.StringIO()
         for target, value in [("http", self.kaikki),
                               ("console", Console(file=self.output, width=200))]:
-            patcher = patch.object(updates, target, value)
+            patcher = patch.object(downloads, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
         self.addCleanup(self.close_db)
@@ -91,19 +90,19 @@ class LanguageDataTests(unittest.TestCase):
 
     def said(self):
         text, self.output = self.output.getvalue(), io.StringIO()
-        updates.console.file = self.output
+        downloads.console.file = self.output
         return text
 
     def test_resolve_codes_and_names(self):
-        with patch.object(updates, "kaikki_languages", return_value=["Galician", "Old English"]):
-            self.assertEqual(updates.resolve("es", self.db), ("es", "Spanish"))
-            self.assertEqual(updates.resolve("SPANISH", self.db), ("es", "Spanish"))
-            self.assertEqual(updates.resolve("old english", self.db), (None, "Old English"))
+        with patch.object(downloads, "kaikki_languages", return_value=["Galician", "Old English"]):
+            self.assertEqual(downloads.resolve("es", self.db), ("es", "Spanish"))
+            self.assertEqual(downloads.resolve("SPANISH", self.db), ("es", "Spanish"))
+            self.assertEqual(downloads.resolve("old english", self.db), (None, "Old English"))
             with self.assertRaisesRegex(LookupError, "Unknown language 'Klingon'"):
-                updates.resolve("Klingon", self.db)
+                downloads.resolve("Klingon", self.db)
 
     def test_kaikki_url(self):
-        self.assertEqual(updates.kaikki_url("Old English"),
+        self.assertEqual(downloads.kaikki_url("Old English"),
                          "https://kaikki.org/dictionary/Old%20English/"
                          "kaikki.org-dictionary-OldEnglish.jsonl.gz")
 
@@ -111,53 +110,53 @@ class LanguageDataTests(unittest.TestCase):
         old = datetime(2026, 10, 30, tzinfo=timezone.utc)
         self.kaikki.publish("Spanish", kaikki_file(self.root / "src.gz"), old)
 
-        updates.download_languages(["es"], self.db)
+        downloads.download_languages(["es"], self.db)
         self.assertIn("✓ Spanish (es) installed: 2 entries", self.said())
         self.assertEqual(offline.fetch_definitions("hola", "es", db_path=self.db)[0][1],
                          "hola in English")
         self.assertFalse(list(self.root.glob("kaikki*")))  # the download was cleaned up
-        info = updates.installed(self.db)["es"]
+        info = downloads.installed(self.db)["es"]
         self.assertEqual(info["entries"], 2)
         self.assertEqual(datetime.fromisoformat(info["remote_modified"]), old)
 
-        updates.download_languages(["Spanish"], self.db)  # already there: no second download
+        downloads.download_languages(["Spanish"], self.db)  # already there: no second download
         self.assertIn("already installed and up to date", self.said())
         self.assertEqual(len(self.kaikki.downloads), 1)
 
-        updates.update_languages([], self.db)
+        downloads.update_languages([], self.db)
         self.assertIn("Spanish (es) is up to date", self.said())
         self.assertEqual(len(self.kaikki.downloads), 1)
 
         new = old + timedelta(days=7)
         self.kaikki.publish("Spanish", kaikki_file(self.root / "src.gz", words=("hola", "gato",
                                                                                "casa")), new)
-        self.assertEqual(updates.check(self.db)[0][4], "outdated")
-        updates.download_languages(["es"], self.db)  # /download points to /update instead
+        self.assertEqual(downloads.check(self.db)[0][4], "outdated")
+        downloads.download_languages(["es"], self.db)  # /download points to /update instead
         self.assertIn("Run /update es", self.said())
         self.assertEqual(len(self.kaikki.downloads), 1)
 
-        updates.update_languages(["es"], self.db)
+        downloads.update_languages(["es"], self.db)
         self.assertIn("✓ Spanish (es) installed: 3 entries", self.said())
-        self.assertEqual(datetime.fromisoformat(updates.installed(self.db)["es"]["remote_modified"]),
+        self.assertEqual(datetime.fromisoformat(downloads.installed(self.db)["es"]["remote_modified"]),
                          new)
         self.assertEqual(offline.fetch_definitions("perro", "es", db_path=self.db), [])
 
     def test_name_only_language_reads_its_code_from_the_file(self):
         self.kaikki.publish("Galician", kaikki_file(self.root / "src.gz", lang="gl"),
                             datetime(2026, 10, 30, tzinfo=timezone.utc))
-        with patch.object(updates, "kaikki_languages", return_value=["Galician"]):
-            updates.download_languages(["galician"], self.db)
+        with patch.object(downloads, "kaikki_languages", return_value=["Galician"]):
+            downloads.download_languages(["galician"], self.db)
         self.assertIn("✓ Galician (gl) installed", self.said())
-        self.assertEqual(updates.resolve("gl", self.db), ("gl", "Galician"))
+        self.assertEqual(downloads.resolve("gl", self.db), ("gl", "Galician"))
 
     def test_existing_file_with_same_size_is_adopted_instead_of_downloaded(self):
         body = kaikki_file(self.root / "kaikki.org-dictionary-French.jsonl.gz", lang="fr")
         offline.build(str(self.root / "kaikki.org-dictionary-French.jsonl.gz"), self.db, ["fr"],
                       progress=lambda *a: None)
-        self.assertIsNone(updates.installed(self.db)["fr"]["remote_modified"])
+        self.assertIsNone(downloads.installed(self.db)["fr"]["remote_modified"])
         self.kaikki.publish("French", body, datetime(2026, 10, 30, tzinfo=timezone.utc))
-        self.assertEqual(updates.check(self.db)[0][4], "current")
-        self.assertIsNotNone(updates.installed(self.db)["fr"]["remote_modified"])
+        self.assertEqual(downloads.check(self.db)[0][4], "current")
+        self.assertIsNotNone(downloads.installed(self.db)["fr"]["remote_modified"])
         self.assertEqual(self.kaikki.downloads, [])
 
     def test_unknown_date_is_updated(self):
@@ -166,79 +165,64 @@ class LanguageDataTests(unittest.TestCase):
         self.kaikki.publish("French", kaikki_file(self.root / "src.gz", lang="fr",
                                                   words=("chat", "chien", "maison")),
                             datetime(2026, 10, 30, tzinfo=timezone.utc))
-        updates.update_languages(["fr"], self.db)
+        downloads.update_languages(["fr"], self.db)
         self.assertIn("French (fr) installed: 3 entries", self.said())
 
     def test_failed_download_keeps_old_data(self):
         self.kaikki.publish("Spanish", kaikki_file(self.root / "src.gz"),
                             datetime(2026, 10, 30, tzinfo=timezone.utc))
-        updates.download_languages(["es"], self.db)
+        downloads.download_languages(["es"], self.db)
         self.kaikki.publish("Spanish", b"not gzip", datetime(2026, 11, 6, tzinfo=timezone.utc))
-        updates.update_languages(["es"], self.db)
+        downloads.update_languages(["es"], self.db)
         self.assertIn("It keeps its old data", self.said())
         self.assertEqual(len(offline.fetch_definitions("hola", "es", db_path=self.db)), 1)
         self.assertFalse(list(self.root.glob("kaikki*")))
 
     def test_when(self):
-        self.assertEqual(updates.when(None), "unknown")
+        self.assertEqual(downloads.when(None), "unknown")
         today = datetime.now(timezone.utc).isoformat()
-        self.assertTrue(updates.when(today).endswith("(today)"))
+        self.assertTrue(downloads.when(today).endswith("(today)"))
 
 
-def git(cwd, *args):
-    return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=t@example.com",
-                           "-c", "init.defaultBranch=main", *args],
-                          cwd=cwd, check=True, capture_output=True, text=True).stdout
-
-
-class AppUpdateTests(unittest.TestCase):
+class MoreUpdatesTests(unittest.TestCase):
 
     def setUp(self):
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        root = Path(temp.name)
-        git(root, "init", "--bare", "-q", "origin.git")
-        git(root, "clone", "-q", "origin.git", "app")
-        self.app = root / "app"
-        (self.app / "chat.py").write_text("v1\n")
-        git(self.app, "add", ".")
-        git(self.app, "commit", "-q", "-m", "v1")
-        git(self.app, "push", "-q", "-u", "origin", "HEAD")
-        git(root, "clone", "-q", "origin.git", "other")
-        self.other = root / "other"
         self.output = io.StringIO()
-        for target, value in [("APP_DIR", str(self.app)),
-                              ("console", Console(file=self.output, width=200))]:
-            patcher = patch.object(updates, target, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
+        patcher = patch.object(downloads, "console", Console(file=self.output, width=200))
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
-    def publish_v2(self):
-        (self.other / "chat.py").write_text("v2\n")
-        git(self.other, "commit", "-q", "-am", "Release v2")
-        git(self.other, "push", "-q")
+    def test_show_languages_table_and_empty(self):
+        downloads.show_languages(os.path.join(tempfile.gettempdir(), "no-such.db"))
+        self.assertIn("No languages downloaded yet", self.output.getvalue())
+        info = {"name": "Spanish", "entries": 813999, "remote_modified": "2026-10-30T00:00:00+00:00"}
+        rows = [("es", "Spanish", info, {"modified": "2026-11-06T00:00:00+00:00"}, "outdated", None),
+                ("fr", "French", dict(info, name="French"), None, "error", "timed out")]
+        with patch.object(downloads, "installed", return_value={"es": info}), \
+                patch.object(downloads, "check", return_value=rows):
+            downloads.show_languages("x.db")
+        text = self.output.getvalue()
+        for expected in ("Spanish (es)", "813,999", "30 Oct 2026", "06 Nov 2026",
+                         "↑ update available", "couldn't check", "Run /update"):
+            self.assertIn(expected, text)
 
-    def test_up_to_date(self):
-        self.assertFalse(updates.update_app())
-        self.assertIn("up to date", self.output.getvalue())
+    def test_remote_info_missing_file(self):
+        with patch.object(downloads.http, "head", return_value=NS(status_code=404)):
+            with self.assertRaisesRegex(LookupError, "no download for Klingon"):
+                downloads.remote_info("Klingon")
 
-    def test_fast_forward_update(self):
-        self.publish_v2()
-        self.assertTrue(updates.update_app())
-        self.assertEqual((self.app / "chat.py").read_text(), "v2\n")
-        self.assertIn("Release v2", self.output.getvalue())
+    def test_kaikki_languages_parses_index(self):
+        page = NS(text='<a href="Spanish/index.html">x</a><a href="Old%20English/index.html">'
+                       '<a href="All%20languages%20combined/index.html"><a href="other.html">',
+                  raise_for_status=lambda: None)
+        with patch.object(downloads, "_kaikki_names", []), \
+                patch.object(downloads.http, "get", return_value=page):
+            self.assertEqual(downloads.kaikki_languages(), ["Old English", "Spanish"])
 
-    def test_local_edits_are_never_overwritten(self):
-        self.publish_v2()
-        (self.app / "chat.py").write_text("my edit\n")
-        self.assertFalse(updates.update_app())
-        self.assertEqual((self.app / "chat.py").read_text(), "my edit\n")
-        self.assertIn("You've edited these files", self.output.getvalue())
-
-    def test_not_a_git_copy(self):
-        with patch.object(updates, "APP_DIR", tempfile.gettempdir()):
-            self.assertFalse(updates.update_app())
-        self.assertIn("wasn't installed with git", self.output.getvalue())
+    def test_download_and_update_with_nothing_installed(self):
+        with patch.object(downloads, "installed", return_value={}):
+            downloads.update_languages([], "x.db")
+        self.assertIn("No languages downloaded yet", self.output.getvalue())
 
 
 if __name__ == "__main__":

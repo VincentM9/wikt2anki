@@ -1,6 +1,6 @@
 """API keys in a .env file, and logging in to OpenRouter through the browser.
 
-The .env file sits next to this script and holds lines like OPENROUTER_API_KEY=sk-or-...
+The .env file sits in the project folder and holds lines like OPENROUTER_API_KEY=sk-or-...
 Variables already set in the environment take priority over it. Keep it out of git.
 
 The browser login uses OpenRouter's OAuth PKCE flow (openrouter.ai/docs, "OAuth PKCE"):
@@ -21,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 import requests
 
-ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+from ..paths import ENV_FILE
 OPENROUTER_AUTH_URL = "https://openrouter.ai/auth"
 OPENROUTER_EXCHANGE_URL = "https://openrouter.ai/api/v1/auth/keys"
 LOGIN_TIMEOUT = 300  # seconds to wait for the browser

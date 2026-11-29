@@ -6,9 +6,10 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
+import questionary
 from rich.console import Console
 
-import tui
+from wikt2anki.chat import tui
 
 PROVIDERS = {"claude": ("ANTHROPIC_API_KEY", "claude-x"), "openrouter": ("OPENROUTER_API_KEY",
                                                                        "openrouter/free"),
@@ -36,7 +37,7 @@ class MenuSequenceTests(unittest.TestCase):
             if db_exists:
                 open(db, "w").close()
             with patch.object(tui, "_select", side_effect=select), \
-                    patch("offline.languages", return_value=["en", "fr"]), \
+                    patch("wikt2anki.dictionary.offline.languages", return_value=["en", "fr"]), \
                     patch.object(tui.console, "print"):
                 result = tui.setup(db, PROVIDERS, list_models, sign_in_choices, **given)
         return result, asked, db
@@ -100,7 +101,7 @@ class MenuContentTests(unittest.TestCase):
             online, offline = self.choices(tui.choose_mode, db)
             self.assertIn("/download es", offline.disabled)
             open(db, "w").close()
-            with patch("offline.languages", return_value=["en", "es"]):
+            with patch("wikt2anki.dictionary.offline.languages", return_value=["en", "es"]):
                 _, offline = self.choices(tui.choose_mode, db)
         self.assertIsNone(offline.disabled)
         self.assertIn("English, Spanish", offline.title)
@@ -113,7 +114,8 @@ class MenuContentTests(unittest.TestCase):
         self.assertNotIn("key found", titles["claude"])
         self.assertIn("key found in OPENROUTER_API_KEY", titles["openrouter"])
         self.assertIn("free models available", titles["openrouter"])
-        self.assertIn("Ollama", titles["local"])
+        self.assertTrue(titles["local"].startswith("Local models"))
+        self.assertIn("Ollama, LM Studio, llama.cpp", titles["local"])
 
     def test_model_menu_accepts_labels(self):
         with patch.object(tui, "_select", return_value="b") as select:
@@ -121,6 +123,19 @@ class MenuContentTests(unittest.TestCase):
         choices, default = select.call_args.args[1], select.call_args.args[2]
         self.assertEqual([getattr(c, "value", c) for c in choices], ["a", "b"])
         self.assertEqual(default, "b")
+
+    def test_model_menu_groups_local_servers(self):
+        groups = [tui.ModelGroup("Ollama  localhost:11434", [("gemma  (loaded)", ("o", "gemma"))]),
+                  tui.ModelGroup("LM Studio  localhost:1234", [], "server not running", "open it")]
+        with patch.object(tui, "_select", return_value=("o", "gemma")) as select:
+            tui.choose_model(groups, default=("o", "gemma"))
+        choices, default = select.call_args.args[1], select.call_args.args[2]
+        self.assertIsInstance(choices[0], questionary.Separator)
+        self.assertIn("Ollama  localhost:11434", choices[0].title)
+        self.assertEqual((choices[1].title, choices[1].value), ("gemma  (loaded)", ("o", "gemma")))
+        self.assertIn("LM Studio", choices[2].title)
+        self.assertEqual((choices[3].title, choices[3].disabled), ("server not running", "open it"))
+        self.assertEqual(default, ("o", "gemma"))
 
 
 class SelectTests(unittest.TestCase):

@@ -9,7 +9,8 @@ from unittest.mock import Mock, patch
 
 import requests
 
-import make_deck
+from wikt2anki import cards, deck
+from wikt2anki.dictionary import wiktionary
 
 # Shaped like en.wiktionary.org/api/rest_v1/page/definition/<word> responses.
 WIKTIONARY = {
@@ -44,7 +45,7 @@ class FetchDefinitionsTests(unittest.TestCase):
         session = Mock()
         session.get.side_effect = list(replies)
         with patch("builtins.print"), patch("time.sleep") as sleep:
-            result = make_deck.fetch_definitions("perro", session=session, **kwargs)
+            result = wiktionary.fetch_definitions("perro", session=session, **kwargs)
         return result, session, sleep
 
     def test_parses_entries_for_the_language(self):
@@ -83,21 +84,21 @@ class FetchDefinitionsTests(unittest.TestCase):
     def test_spaces_and_special_characters_are_encoded(self):
         session = Mock()
         session.get.return_value = reply(404)
-        make_deck.fetch_definitions("red herring/x", session=session)
+        wiktionary.fetch_definitions("red herring/x", session=session)
         self.assertIn("red_herring%2Fx", session.get.call_args.args[0])
 
 
 class FormatTests(unittest.TestCase):
 
     def test_format_back_groups_by_part_of_speech_and_escapes(self):
-        back = make_deck.format_back([("Noun", "a <b> & c", ["“quoted”"]), ("Noun", "two", []),
+        back = cards.format_back([("Noun", "a <b> & c", ["“quoted”"]), ("Noun", "two", []),
                                       ("Verb", "three", [])])
         self.assertEqual(back.count("<ol>"), 2)
         self.assertIn("a &lt;b&gt; &amp; c", back)
         self.assertTrue(back.endswith("</ol>"))
 
     def test_strip_html(self):
-        self.assertEqual(make_deck.strip_html(" <i>caf&eacute;</i> "), "café")
+        self.assertEqual(wiktionary.strip_html(" <i>caf&eacute;</i> "), "café")
 
 
 class CommandLineTests(unittest.TestCase):
@@ -119,10 +120,10 @@ class CommandLineTests(unittest.TestCase):
                 raise requests.ConnectionError("offline")
             return found.get(word, [])
 
-        with patch("sys.argv", ["make_deck.py", *argv]), \
-                patch.object(make_deck, "fetch_definitions", side_effect=fake_fetch) as fetch, \
+        with patch("sys.argv", ["run.py deck", *argv]), \
+                patch.object(deck, "fetch_definitions", side_effect=fake_fetch) as fetch, \
                 patch("time.sleep"), patch("builtins.print") as printed:
-            make_deck.main()
+            deck.main()
         return fetch, "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
 
     def test_words_from_args_and_file_make_an_apkg(self):
