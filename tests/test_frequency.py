@@ -1,0 +1,53 @@
+"""Word frequencies (wordfreq), and the chat tools that use them."""
+
+import unittest
+from unittest.mock import patch
+
+from wikt2anki.chat import tools
+from wikt2anki.dictionary import frequency
+
+
+class FrequencyTests(unittest.TestCase):
+
+    def test_word_frequency(self):
+        result = tools.word_frequency.call({"words": ["perro", "ornitorrinco", "xqzz", " "],
+                                            "lang": "es"})
+        lines = result.splitlines()
+        self.assertEqual(len(lines), 3)
+        self.assertRegex(lines[0], r"^perro: [45]\.\d \((very )?common\)$")
+        self.assertIn("rare", lines[1])
+        self.assertEqual(lines[2], "xqzz: 0.0 (not in the frequency list)")
+
+    def test_common_words(self):
+        first = tools.common_words.call({"lang": "en", "count": 5})
+        self.assertTrue(first.startswith("Words 1-5 by frequency: the, "))
+        later = tools.common_words.call({"lang": "es", "count": 500, "start": 100})
+        self.assertIn("Words 101-300", later)  # at most 200 at a time
+        self.assertFalse(any(c.isdigit() for c in later.split(": ", 1)[1]))
+
+    def test_unsupported_language_and_missing_package(self):
+        self.assertIn("No word-frequency list for 'xx'", frequency.common_words("xx"))
+        with patch.dict("sys.modules", {"wordfreq": None}):
+            self.assertIn("isn't installed", frequency.word_frequency(["a"]))
+
+    def test_frequency_labels(self):
+        self.assertEqual([frequency.frequency_label(z) for z in (7, 5.5, 4, 3.2, 1, 0)],
+                         ["extremely common", "very common", "common", "uncommon", "rare",
+                          "not in the frequency list"])
+
+
+class FrequencyEdgeTests(unittest.TestCase):
+
+    def test_words_that_cant_be_checked_and_ranks_past_the_end(self):
+        import wordfreq
+        with patch.object(wordfreq, "zipf_frequency", side_effect=ImportError("No module MeCab")):
+            self.assertEqual(frequency.word_frequency(["猫"], "ja"),
+                             "猫: unknown (ImportError: No module MeCab)")
+        self.assertEqual(frequency.word_frequency([" ", ""], "en"), "No words given.")
+        with patch.object(wordfreq, "top_n_list", return_value=["the", "of", "2021"]):
+            self.assertEqual(frequency.common_words("en", 5, start=10),
+                             "The 'en' list has only 2 words.")
+
+
+if __name__ == "__main__":
+    unittest.main()

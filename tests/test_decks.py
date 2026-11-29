@@ -12,9 +12,9 @@ from unittest.mock import Mock, patch
 import anthropic
 import genanki
 
-import chat
-import make_deck
-import offline
+from wikt2anki import cards
+from wikt2anki.chat import app, commands, providers, tools
+from wikt2anki.dictionary import offline
 
 
 def entry(lang, gloss):
@@ -78,23 +78,23 @@ class DeckTests(OfflineDB, unittest.TestCase):
     def test_tsv_round_trip(self):
         path = self.root / "deck.tsv"
         back = '<ol><li>one\r\ntwo\t"quoted"</li></ol>'
-        make_deck.write_tsv([("<x>", back, "source", "fr")], path)
+        cards.write_tsv([("<x>", back, "source", "fr")], path)
         with path.open(newline="", encoding="utf-8") as f:
             self.assertEqual(f.readline().strip(), "#separator:tab")
             self.assertEqual(f.readline().strip(), "#html:true")
             self.assertEqual(list(csv.reader(f, delimiter="\t")), [["&lt;x&gt;", back, "source"]])
 
     def test_multilingual_chat_export_and_removal(self):
-        with patch.object(chat, "cards", {}), patch.object(chat, "offline_db", self.db), \
-                patch.object(chat, "unsaved", False), patch.object(chat, "legacy_guid_lang", "fr"):
+        with patch.object(tools, "cards", {}), patch.object(tools, "offline_db", self.db), \
+                patch.object(tools, "unsaved", False), patch.object(tools, "legacy_guid_lang", "fr"):
             for lang in ("fr", "en", "fr"):
-                chat.lookup_words.call({"words": ["chat"], "lang": lang})
-            self.assertEqual(chat.list_words.call({}), "2 word(s): chat (fr), chat (en)")
-            self.assertIn("Specify a language", chat.remove_words.call({"words": ["chat"]}))
+                tools.lookup_words.call({"words": ["chat"], "lang": lang})
+            self.assertEqual(tools.list_words.call({}), "2 word(s): chat (fr), chat (en)")
+            self.assertIn("Specify a language", tools.remove_words.call({"words": ["chat"]}))
             previous = os.getcwd()
             self.addCleanup(os.chdir, previous)
             os.chdir(self.root)
-            chat.save_deck.call({"deck_name": "Mixed", "filename": "mixed.apkg", "reverse": True})
+            tools.save_deck.call({"deck_name": "Mixed", "filename": "mixed.apkg", "reverse": True})
             with zipfile.ZipFile("mixed.apkg") as package:
                 package.extract("collection.anki2", self.root)
             db = sqlite3.connect(self.root / "collection.anki2")
@@ -104,42 +104,42 @@ class DeckTests(OfflineDB, unittest.TestCase):
             self.assertIn("cat", notes[genanki.guid_for("Mixed", "chat")])
             self.assertIn("conversation", notes[genanki.guid_for("Mixed", "chat", "en")])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM cards").fetchone()[0], 4)
-            self.assertFalse(chat.unsaved)
-            chat.remove_words.call({"words": ["chat"], "lang": "fr"})
-            self.assertEqual(chat.list_words.call({}), "1 word(s): chat (en)")
-            chat.remove_words.call({"words": ["chat"]})
-            self.assertTrue(chat.unsaved)
-            self.assertEqual(chat.list_words.call({}), "The deck is empty.")
+            self.assertFalse(tools.unsaved)
+            tools.remove_words.call({"words": ["chat"], "lang": "fr"})
+            self.assertEqual(tools.list_words.call({}), "1 word(s): chat (en)")
+            tools.remove_words.call({"words": ["chat"]})
+            self.assertTrue(tools.unsaved)
+            self.assertEqual(tools.list_words.call({}), "The deck is empty.")
 
 
 class ChatLoopTests(unittest.TestCase):
-    """chat.main() survives failed turns and tells the AI about deck changes it missed."""
+    """app.main() survives failed turns and tells the AI about deck changes it missed."""
 
     def run_chat(self, inputs, turns):
         """Run main() with scripted user input; `turns` are fake run_turn functions, one per message."""
         seen = []  # copies of the history each turn was sent
         turns = iter(turns)
 
-        def run_turn(client, model, messages):
+        def run_turn(client, model, messages, *tool_settings):
             seen.append([dict(m) for m in messages])
             next(turns)(messages)
 
         env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
-        with patch.object(chat, "cards", {}), patch.object(chat, "unsaved", False), \
+        with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
                 patch.dict(os.environ, env, clear=True), \
                 patch("sys.argv", ["chat.py", "--no-menu"]), \
-                patch.object(chat.auth, "ENV_FILE", os.devnull), \
+                patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=[*inputs, EOFError]), \
-                patch.object(chat, "make_client", return_value=(anthropic, None, run_turn)), \
-                patch.object(chat, "check_key", return_value=None), \
+                patch.object(app, "make_client", return_value=(anthropic, None, run_turn)), \
+                patch.object(app, "check_key", return_value=None), \
                 patch("builtins.print"):
-            chat.main()
-            return seen, dict(chat.cards)
+            app.main()
+            return seen, dict(tools.cards)
 
     @staticmethod
     def add_card_then(exc):
         def turn(messages):
-            chat.cards["chat", "fr"] = ("<ol><li>cat</li></ol>", "src")
+            tools.cards["chat", "fr"] = ("<ol><li>cat</li></ol>", "src")
             messages.append({"role": "assistant", "content": "partial"})
             raise exc
         return turn
@@ -200,14 +200,14 @@ class ChatLoopTests(unittest.TestCase):
 
     def test_completed_save_survives_dropped_turn(self):
         def add(messages):
-            chat.cards["chat", "fr"] = ("cat", "src")
+            tools.cards["chat", "fr"] = ("cat", "src")
             self.reply(messages)
 
         def save_then_fail(messages):
-            chat.save_deck.call({"filename": "saved.tsv"})
+            tools.save_deck.call({"filename": "saved.tsv"})
             raise RuntimeError("connection lost")
 
-        with patch.object(chat, "write_tsv") as writer:
+        with patch.object(tools, "write_tsv") as writer:
             seen, _ = self.run_chat(["add", "save", "where?", "again"],
                                     [add, save_then_fail, self.reply, self.reply])
         writer.assert_called_once()
@@ -217,7 +217,7 @@ class ChatLoopTests(unittest.TestCase):
     def test_recovery_message_is_bounded_for_large_deck_and_long_words(self):
         def bulk_add(messages):
             for i in range(5000):
-                chat.cards[str(i) + "x" * 500, "en"] = ("definition", "src")
+                tools.cards[str(i) + "x" * 500, "en"] = ("definition", "src")
             raise KeyboardInterrupt()
 
         seen, _ = self.run_chat(["add", "continue"], [bulk_add, self.reply])
@@ -229,9 +229,9 @@ class ChatLoopTests(unittest.TestCase):
 class OpenRouterTests(unittest.TestCase):
 
     def test_key_prefixes(self):
-        self.assertEqual(chat.guess_provider("sk-or-v1-abc"), "openrouter")
-        self.assertEqual(chat.guess_provider("sk-ant-abc"), "claude")
-        self.assertEqual(chat.guess_provider("sk-proj-abc"), "openai")
+        self.assertEqual(providers.guess_provider("sk-or-v1-abc"), "openrouter")
+        self.assertEqual(providers.guess_provider("sk-ant-abc"), "claude")
+        self.assertEqual(providers.guess_provider("sk-proj-abc"), "openai")
 
     def test_free_models_need_zero_price_and_tools(self):
         models = [
@@ -247,17 +247,17 @@ class OpenRouterTests(unittest.TestCase):
             {"id": "openrouter/free", "pricing": {"prompt": "0", "completion": "0"},
              "supported_parameters": ["tools"]},  # offered separately as the default
         ]
-        self.assertEqual(chat.openrouter_free_models(models), ["a:free"])
+        self.assertEqual(providers.openrouter_free_models(models), ["a:free"])
 
     def test_free_requests_left(self):
         client = Mock()
         client.get.return_value = {"data": {"free_model_daily_requests":
                                             {"used": 8, "limit": 50, "remaining": 42}}}
-        self.assertEqual(chat.openrouter_free_requests(client), "42 of 50")
+        self.assertEqual(providers.openrouter_free_requests(client), "42 of 50")
         client.get.return_value = {"data": {}}  # field missing: show nothing, don't fail
-        self.assertIsNone(chat.openrouter_free_requests(client))
+        self.assertIsNone(providers.openrouter_free_requests(client))
         client.get.side_effect = RuntimeError("offline")
-        self.assertIsNone(chat.openrouter_free_requests(client))
+        self.assertIsNone(providers.openrouter_free_requests(client))
 
 
 class ChatUsabilityTests(OfflineDB, unittest.TestCase):
@@ -267,55 +267,55 @@ class ChatUsabilityTests(OfflineDB, unittest.TestCase):
         return [("Interjection", f"{word} in English", []), ("Noun", "another sense", [])]
 
     def test_language_missing_offline_is_looked_up_online(self):
-        with patch.object(chat, "cards", {}), patch.object(chat, "offline_db", self.db), \
-                patch.object(chat, "fetch_definitions", side_effect=self.online) as online, \
+        with patch.object(tools, "cards", {}), patch.object(tools, "offline_db", self.db), \
+                patch.object(tools, "fetch_definitions", side_effect=self.online) as online, \
                 patch("time.sleep"), patch("builtins.print"):
-            result = chat.lookup_words.call({"words": ["hola"], "lang": "es"})
+            result = tools.lookup_words.call({"words": ["hola"], "lang": "es"})
             self.assertIn("'es' isn't in the offline database (it has: en, fr)", result)
             self.assertIn("hola: added. (Interjection) hola in English (+1 more)", result)
-            self.assertIn(("hola", "es"), chat.cards)
+            self.assertIn(("hola", "es"), tools.cards)
             online.assert_called_once()
             # Languages that are in the database still use it, without going online.
-            chat.lookup_words.call({"words": ["chat"], "lang": "fr"})
+            tools.lookup_words.call({"words": ["chat"], "lang": "fr"})
             online.assert_called_once()
-            self.assertIn(("chat", "fr"), chat.cards)
+            self.assertIn(("chat", "fr"), tools.cards)
 
     def test_brief_shortens_long_definitions(self):
-        text = chat.brief([("Noun", "x" * 200, []), ("Verb", "y", [])])
+        text = tools.brief([("Noun", "x" * 200, []), ("Verb", "y", [])])
         self.assertLessEqual(len(text), 90 + len(" (+1 more)"))
         self.assertTrue(text.endswith("… (+1 more)"))
-        self.assertEqual(chat.brief([("Noun", "cat", [])]), "(Noun) cat")
+        self.assertEqual(tools.brief([("Noun", "cat", [])]), "(Noun) cat")
 
     def test_split_command_words(self):
-        self.assertEqual(chat.split_command_words("es: hola, buenos días"),
+        self.assertEqual(commands.split_command_words("es: hola, buenos días"),
                          ("es", ["hola", "buenos días"]))
-        self.assertEqual(chat.split_command_words("hola gracias hola"), (None, ["hola", "gracias"]))
+        self.assertEqual(commands.split_command_words("hola gracias hola"), (None, ["hola", "gracias"]))
         words = self.root / "list.txt"
         words.write_text("# greetings\nhola\n\ngracias\n", encoding="utf-8")
-        self.assertEqual(chat.split_command_words(f"fr: {words}"), ("fr", ["hola", "gracias"]))
+        self.assertEqual(commands.split_command_words(f"fr: {words}"), ("fr", ["hola", "gracias"]))
 
     def test_commands_change_deck_without_ai_and_ai_is_told(self):
         seen = []
 
-        def run_turn(client, model, messages):
+        def run_turn(client, model, messages, *tool_settings):
             seen.append([dict(m) for m in messages])
             messages.append({"role": "assistant", "content": "ok"})
 
         inputs = ["/add es: hola, gracias", "/remove gracias", "/list", "/nope", "what now?",
                   "and now?"]
         env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
-        with patch.object(chat, "cards", {}), patch.object(chat, "unsaved", False), \
-                patch.object(chat, "offline_db", None), patch.object(chat, "last_lang", "en"), \
+        with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
+                patch.object(tools, "offline_db", None), patch.object(tools, "last_lang", "en"), \
                 patch.dict(os.environ, env, clear=True), \
                 patch("sys.argv", ["chat.py", "--no-menu"]), \
-                patch.object(chat.auth, "ENV_FILE", os.devnull), \
+                patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=[*inputs, EOFError]), \
-                patch.object(chat, "make_client", return_value=(anthropic, None, run_turn)), \
-                patch.object(chat, "check_key", return_value=None), \
-                patch.object(chat, "fetch_definitions", side_effect=self.online), \
+                patch.object(app, "make_client", return_value=(anthropic, None, run_turn)), \
+                patch.object(app, "check_key", return_value=None), \
+                patch.object(tools, "fetch_definitions", side_effect=self.online), \
                 patch("time.sleep"), patch("builtins.print") as printed:
-            chat.main()
-            self.assertEqual(list(chat.cards), [("hola", "es")])
+            app.main()
+            self.assertEqual(list(tools.cards), [("hola", "es")])
         output = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
         self.assertIn("Added 2 of 2 word(s)", output)
         self.assertIn("1 word(s): hola (es)", output)

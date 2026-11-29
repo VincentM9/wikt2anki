@@ -47,11 +47,15 @@ jobs:
       - name: Unit tests
         run: python run.py -m unittest discover tests -v
 
-      - name: Scripts start
+      - name: Commands start
         run: |
-          python run.py chat.py --help
+          python run.py chat --help
+          python run.py deck --help
+          python run.py dictionary --help
+          python run.py chat.py --help        # the old script names still work
           python run.py make_deck.py --help
           python run.py offline.py --help
+          cd .. && python wikt2anki/run.py deck --help   # and from another folder
 
       - name: Exit codes are passed through
         run: |

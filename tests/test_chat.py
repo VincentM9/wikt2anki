@@ -1,7 +1,6 @@
-"""chat.py: the AI tool loops, providers, key handling at startup, and chat-time errors."""
+"""The chat: the AI tool loops, providers, key handling at startup, and chat-time errors."""
 
 import importlib
-import json
 import os
 import tempfile
 import unittest
@@ -12,7 +11,8 @@ from unittest.mock import MagicMock, Mock, patch
 import anthropic
 import openai
 
-import chat
+from wikt2anki.chat import app, commands, local, providers, tools
+from wikt2anki.paths import DEFAULT_DB
 
 try:  # the HTTP library the API clients are built on
     http_lib = importlib.import_module("httpx2")
@@ -35,7 +35,7 @@ class ToolLoopTests(unittest.TestCase):
 
     def setUp(self):
         for target, value in [("cards", {}), ("unsaved", False)]:
-            patcher = patch.object(chat, target, value)
+            patcher = patch.object(tools, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -57,7 +57,7 @@ class ToolLoopTests(unittest.TestCase):
         ]
         messages = [{"role": "user", "content": "what's in my deck?"}]
         with patch("builtins.print") as printed:
-            chat.run_turn_openai(client, "model", messages)
+            providers.run_turn_openai(client, "model", messages)
         results = [m["content"] for m in messages if m.get("role") == "tool"]
         self.assertEqual(results[0], "The deck is empty.")
         self.assertTrue(results[1].startswith("Error:"))  # bad JSON goes back to the model
@@ -65,9 +65,10 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual(messages[-1]["content"], "Your deck is empty.")
         printed.assert_any_call("\nai> Your deck is empty.")
         sent = client.chat.completions.create.call_args.kwargs
-        self.assertEqual(sent["messages"][0], {"role": "system", "content": chat.SYSTEM})
+        self.assertEqual(sent["messages"][0], {"role": "system", "content": tools.SYSTEM})
         self.assertEqual({t["function"]["name"] for t in sent["tools"]},
-                         {"lookup_words", "remove_words", "list_words", "save_deck"})
+                         {"lookup_words", "remove_words", "list_words", "save_deck",
+                          "word_frequency", "common_words", "web_search", "read_web_page"})
 
     def test_claude_loop_mirrors_history_and_shows_refusals(self):
         replies = [NS(content=[NS(type="text", text="Looking."), NS(type="tool_use", text="")],
@@ -81,7 +82,7 @@ class ToolLoopTests(unittest.TestCase):
         client.beta.messages.tool_runner.return_value = runner
         messages = [{"role": "user", "content": "hi"}]
         with patch("builtins.print") as printed:
-            chat.run_turn_claude(client, "claude-model", messages)
+            providers.run_turn_claude(client, "claude-model", messages)
         self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant"])
         printed.assert_any_call("\nai> Looking.")
         printed.assert_any_call("\nai> (declined to answer this request)")
@@ -90,41 +91,41 @@ class ToolLoopTests(unittest.TestCase):
 class ProviderTests(unittest.TestCase):
 
     def test_make_client_per_provider(self):
-        api, client, run_turn = chat.make_client("claude", "sk-ant-x")
+        api, client, run_turn = providers.make_client("claude", "sk-ant-x")
         self.assertIs(api, anthropic)
-        self.assertIs(run_turn, chat.run_turn_claude)
-        _, client, run_turn = chat.make_client("openai", "sk-x")
+        self.assertIs(run_turn, providers.run_turn_claude)
+        _, client, run_turn = providers.make_client("openai", "sk-x")
         self.assertIn("api.openai.com", str(client.base_url))
-        self.assertIs(run_turn, chat.run_turn_openai)
-        _, client, _ = chat.make_client("gemini", "AIza")
+        self.assertIs(run_turn, providers.run_turn_openai)
+        _, client, _ = providers.make_client("gemini", "AIza")
         self.assertIn("generativelanguage.googleapis.com", str(client.base_url))
-        _, client, _ = chat.make_client("openrouter", "sk-or-x")
-        self.assertTrue(str(client.base_url).startswith(chat.OPENROUTER_BASE_URL))
+        _, client, _ = providers.make_client("openrouter", "sk-or-x")
+        self.assertTrue(str(client.base_url).startswith(providers.OPENROUTER_BASE_URL))
         self.assertEqual(client.default_headers.get("X-Title"), "wikt2anki")
-        _, client, _ = chat.make_client("local", None)
-        self.assertTrue(str(client.base_url).startswith(chat.LOCAL_BASE_URL))
+        _, client, _ = providers.make_client("local", None)
+        self.assertTrue(str(client.base_url).startswith(local.OLLAMA.url))  # Ollama by default
         self.assertEqual(client.timeout, 600)
-        _, client, _ = chat.make_client("local", None, "http://localhost:8080/v1")
+        _, client, _ = providers.make_client("local", None, "http://localhost:8080/v1")
         self.assertIn("8080", str(client.base_url))
 
     def test_guess_provider(self):
         for key, provider in [("AIzaSy", "gemini"), ("AQ.abc", "gemini"), ("hello", None),
                               ("sk-or-v1-x", "openrouter"), ("sk-ant-x", "claude")]:
-            self.assertEqual(chat.guess_provider(key), provider)
+            self.assertEqual(providers.guess_provider(key), provider)
 
     def test_check_key(self):
         client = Mock(api_key="sk-secret", base_url="https://api.openai.com/v1/")
-        self.assertIsNone(chat.check_key(openai, client))
+        self.assertIsNone(providers.check_key(openai, client))
         client.models.list.side_effect = api_error(openai, "AuthenticationError", 401,
                                                    "Incorrect key sk-secret")
-        problem = chat.check_key(openai, client)
+        problem = providers.check_key(openai, client)
         self.assertIn("HTTP 401", problem)
         self.assertNotIn("sk-secret", problem)  # the key is never echoed back
         self.assertIn("[REDACTED]", problem)
 
     def test_check_key_uses_openrouter_key_endpoint(self):
-        client = Mock(api_key="sk-or-x", base_url=chat.OPENROUTER_BASE_URL + "/")
-        self.assertIsNone(chat.check_key(openai, client))
+        client = Mock(api_key="sk-or-x", base_url=providers.OPENROUTER_BASE_URL + "/")
+        self.assertIsNone(providers.check_key(openai, client))
         client.get.assert_called_once()
         self.assertEqual(client.get.call_args.args[0], "/key")
         client.models.list.assert_not_called()
@@ -133,19 +134,19 @@ class ProviderTests(unittest.TestCase):
         client = Mock(api_key="local", base_url="http://localhost:11434/v1/")
         client.models.list.side_effect = connection_error(openai)
         with self.assertRaisesRegex(SystemExit, "ollama serve"):
-            chat.check_key(openai, client)
+            providers.check_key(openai, client)
         client.api_key = "sk-x"
         with self.assertRaisesRegex(SystemExit, "internet connection"):
-            chat.check_key(openai, client)
+            providers.check_key(openai, client)
 
     def test_check_local_model(self):
-        client = Mock()
+        client = Mock(base_url=local.OLLAMA.url + "/")
         client.models.list.return_value = [NS(id="qwen3.6:latest"), NS(id="gemma4:e4b")]
         with patch("builtins.print") as printed:
-            chat.check_local_model(client, "qwen3.6")  # ":latest" may be left out
-            chat.check_local_model(client, "gemma4:e4b")
+            local.check_local_model(client, "qwen3.6")  # ":latest" may be left out
+            local.check_local_model(client, "gemma4:e4b")
             printed.assert_not_called()
-            chat.check_local_model(client, "llama9")
+            local.check_local_model(client, "llama9")
         self.assertIn("doesn't list 'llama9'", printed.call_args_list[0].args[0])
         self.assertIn("ollama pull llama9", printed.call_args_list[1].args[0])
 
@@ -157,41 +158,42 @@ class StartupTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.env_file = os.path.join(temp.name, ".env")
-        self.client = Mock(base_url=chat.OPENROUTER_BASE_URL)
+        self.client = Mock(base_url=providers.OPENROUTER_BASE_URL)
         self.used = []  # (provider, key) passed to make_client
 
     def start(self, argv, environ=None, inputs=(), problems=(), keys=(), login=None, tty=False,
-              setup=None):
+              setup=None, run_turn=None):
         """Run main() until the chat prompt, then quit. Returns everything printed."""
         def make_client(provider, key, base_url=None):
-            self.used.append((provider, key))
-            return openai, self.client, Mock()
+            self.used.append((provider, key) if base_url is None else (provider, key, base_url))
+            return openai, self.client, run_turn or Mock()
 
         problems = list(problems)
         patches = [
-            patch.object(chat, "cards", {}), patch.object(chat, "unsaved", False),
+            patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False),
             patch.dict(os.environ, environ or {}, clear=True),
             patch("sys.argv", ["chat.py", *argv]),
-            patch.object(chat.auth, "ENV_FILE", self.env_file),
+            patch.object(app.auth, "ENV_FILE", self.env_file),
             patch("builtins.input", side_effect=[*inputs, EOFError]),
             patch("getpass.getpass", side_effect=[*keys, EOFError]),
-            patch.object(chat, "make_client", side_effect=make_client),
-            patch.object(chat, "check_key",
+            patch.object(app, "make_client", side_effect=make_client),
+            patch.object(local, "check_local_model"),
+            patch.object(app, "check_key",
                          side_effect=lambda api, client: problems.pop(0) if problems else None),
-            patch.object(chat, "openrouter_free_requests", return_value="42 of 50"),
+            patch.object(app, "openrouter_free_requests", return_value="42 of 50"),
             patch("sys.stdin.isatty", return_value=tty),
             patch("sys.stdout.isatty", return_value=tty),
             patch("builtins.print"),
         ]
         if login:
-            patches.append(patch.object(chat.auth, "openrouter_login", side_effect=login))
+            patches.append(patch.object(app.auth, "openrouter_login", side_effect=login))
         if setup:
-            patches.append(patch("tui.setup", side_effect=setup))
-            patches.append(patch("tui.welcome"))
+            patches.append(patch("wikt2anki.chat.tui.setup", side_effect=setup))
+            patches.append(patch("wikt2anki.chat.tui.welcome"))
         for p in patches:
             p.start()
         try:
-            chat.main()
+            app.main()
             return "\n".join(" ".join(map(str, c.args)) for c in print.call_args_list)
         finally:
             for p in reversed(patches):
@@ -267,27 +269,26 @@ class StartupTests(unittest.TestCase):
 
     def test_base_url_implies_local_and_needs_no_key(self):
         self.start(["--base-url", "http://localhost:8080/v1", "--model", "m"])
-        self.assertEqual(self.used, [("local", None)])
+        self.assertEqual(self.used, [("local", None, "http://localhost:8080/v1")])
         self.assertEqual(self.saved(), "")
 
     def test_menu_callbacks(self):
         """With menus, main() passes callbacks to tui.setup: check what they return."""
         seen = {}
+        lm_studio = local.SERVERS[1]
 
         def setup(db_path, providers, list_models, sign_in_choices, *given):
-            local = Mock()
-            local.models.list.return_value = [NS(id="qwen3.6:latest")]
-            down = Mock()
-            down.models.list.side_effect = connection_error(openai)
-            with patch.object(chat, "make_client", side_effect=[(openai, local, None),
-                                                                (openai, down, None)]):
+            found = [local.Found(local.OLLAMA, [("gemma4:e4b", True), ("qwen3.6:latest", False)]),
+                     local.Found(lm_studio)]
+            with patch.object(local, "discover", return_value=found):
                 seen["local"] = list_models("local")
+            with patch.object(local, "discover", return_value=[local.Found(lm_studio)]):
                 seen["local down"] = list_models("local")
             free = {"data": [{"id": "free:free", "pricing": {"prompt": "0", "completion": "0"},
                               "supported_parameters": ["tools"]}]}
-            with patch.object(chat.session, "get", return_value=Mock(json=lambda: free)):
+            with patch.object(app.requests, "get", return_value=Mock(json=lambda: free)):
                 seen["openrouter"] = list_models("openrouter")
-            with patch.object(chat.session, "get", side_effect=chat.requests.ConnectionError()):
+            with patch.object(app.requests, "get", side_effect=app.requests.ConnectionError()):
                 seen["openrouter down"] = list_models("openrouter")
             seen["claude"] = list_models("claude")
             seen["sign in"] = sign_in_choices("openrouter")
@@ -295,8 +296,15 @@ class StartupTests(unittest.TestCase):
             return None, "openrouter", "free:free", "browser"
 
         self.start([], tty=True, setup=setup, login=["sk-or-from-browser"])
-        self.assertEqual(seen["local"], ["qwen3.6:latest"])
-        self.assertIn("Couldn't reach the local model server", seen["local down"])
+        ollama, studio = seen["local"]
+        self.assertEqual(ollama.title, "Ollama  localhost:11434")
+        self.assertEqual(ollama.models, [("gemma4:e4b  (loaded)", (local.OLLAMA.url, "gemma4:e4b")),
+                                         ("qwen3.6:latest", (local.OLLAMA.url, "qwen3.6:latest"))])
+        self.assertEqual(studio.models, [])
+        self.assertEqual(studio.problem, "server not running")
+        self.assertIn("open LM Studio", studio.hint)
+        self.assertIn("No local model server is running", seen["local down"])
+        self.assertIn("LM Studio (localhost:1234): open LM Studio", seen["local down"])
         self.assertEqual(seen["openrouter"][0][1], "openrouter/free")
         self.assertEqual(seen["openrouter"][1:], ["free:free"])
         self.assertEqual(seen["openrouter down"], [])
@@ -306,28 +314,110 @@ class StartupTests(unittest.TestCase):
         # The "browser" choice from the menu started the login.
         self.assertEqual(self.used, [("openrouter", "sk-or-from-browser")])
 
+    def test_local_model_from_the_menu_sets_the_server(self):
+        url = local.SERVERS[1].url
+        self.start([], tty=True,
+                            setup=lambda *a: (None, "local", (url, "google/gemma-4-e4b"), None))
+        self.assertEqual(self.used, [("local", None, url)])
+        self.assertEqual(self.saved(), "")
+
+    def test_local_without_menus_finds_a_server_and_model(self):
+        found = [local.Found(local.OLLAMA, [("gemma4:e4b", False)])]
+        with patch.object(local, "discover", return_value=found):
+            output = self.start(["--provider", "local"])
+            self.assertIn("Using Ollama (gemma4:e4b)", output)
+        with patch.object(local, "discover", return_value=[]), \
+                self.assertRaisesRegex(SystemExit, "No local model server found"):
+            self.start(["--provider", "local"])
+        with patch.object(local, "list_models", return_value=[("m1", True)]):
+            self.assertIn("Using local (m1)", self.start(["--base-url", "http://localhost:9/v1"]))
+        with patch.object(local, "list_models", side_effect=app.requests.ConnectionError()), \
+                self.assertRaisesRegex(SystemExit, "Couldn't reach the local model server"):
+            self.start(["--base-url", "http://localhost:9/v1"])
+
+    def test_no_web_removes_the_web_tools(self):
+        sent = {}
+
+        def run_turn(client, model, messages, tool_list, system):
+            sent.update(tools=[t.name for t in tool_list], system=system)
+
+        self.start(["--base-url", "http://localhost:9/v1", "--model", "m", "--no-web"],
+                   inputs=["hi"], run_turn=run_turn)
+        self.assertNotIn("web_search", sent["tools"])
+        self.assertIn("lookup_words", sent["tools"])
+        self.assertNotIn("web_search", sent["system"])
+
+
+class LocalStartupTests(unittest.TestCase):
+    """app.py's local model choices: the menu's sections and finding a model without it."""
+
+    def test_menu_sections_for_servers_without_models(self):
+        from wikt2anki.chat import tui
+        empty = local.Found(local.OLLAMA, [])
+        with patch.object(local, "discover", return_value=[empty]):
+            # Nothing can be chosen, so there's a message instead of a menu.
+            self.assertIn("Ollama has no models", app.local_model_groups(tui))
+        found = [empty, local.Found(local.SERVERS[1], [("m", False)])]
+        with patch.object(local, "discover", return_value=found) as discover:
+            groups = app.local_model_groups(tui, "http://localhost:9/v1")
+        discover.assert_called_once_with(["http://localhost:9/v1"])
+        self.assertEqual(groups[0].problem, "no models downloaded")
+        self.assertEqual(groups[1].models, [("m", (local.SERVERS[1].url, "m"))])
+
+    def test_resolve_local(self):
+        url = "http://localhost:9/v1"
+        self.assertEqual(app.resolve_local(url, "given"), (url, "given"))
+        with patch.object(local, "list_models", return_value=[]), \
+                self.assertRaisesRegex(SystemExit, "has no models"):
+            app.resolve_local(url, None)
+        # A model no server lists is tried on the first running server (with a warning later).
+        found = [local.Found(local.SERVERS[1]), local.Found(local.OLLAMA, [("gemma", False)])]
+        with patch.object(local, "discover", return_value=found):
+            self.assertEqual(app.resolve_local(None, "nope"), (local.OLLAMA.url, "nope"))
+            self.assertEqual(app.resolve_local(None, None), (local.OLLAMA.url, "gemma"))
+        with patch.object(local, "discover", return_value=found[:1]), \
+                self.assertRaisesRegex(SystemExit, "No local model server is running"):
+            app.resolve_local(None, "nope")
+
+    def test_offline_option(self):
+        argv = ["run.py chat", "--no-menu", "--base-url", "http://localhost:9/v1", "--model", "m"]
+        with tempfile.TemporaryDirectory() as folder:
+            db = os.path.join(folder, "words.db")
+            with patch("sys.argv", [*argv, "--offline", db]), patch("sys.stderr"), \
+                    self.assertRaises(SystemExit):
+                app.main()
+            open(db, "w").close()
+            with patch("sys.argv", [*argv, "--offline", db]), \
+                    patch.object(tools, "offline_db", None), \
+                    patch.object(app.auth, "load_env", return_value=[]), \
+                    patch.object(app, "connect", return_value=(openai, Mock(), Mock(), "local")), \
+                    patch("builtins.input", side_effect=EOFError), patch("builtins.print"):
+                app.main()
+                self.assertEqual(tools.offline_db, db)
+
 
 class ChatErrorTests(unittest.TestCase):
     """Errors during a turn are explained, and the session continues."""
 
     def run_error(self, error, provider="openrouter"):
-        def run_turn(client, model, messages):
+        def run_turn(client, model, messages, tool_list, system):
             raise error
 
         env = {"OPENROUTER_API_KEY": "sk-or-x", "ANTHROPIC_API_KEY": "sk-ant-x"}
         api = anthropic if provider == "claude" else openai
         client = Mock(base_url="http://localhost:11434/v1/")
-        with patch.object(chat, "cards", {}), patch.object(chat, "unsaved", False), \
+        with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
                 patch.dict(os.environ, env, clear=True), \
                 patch("sys.argv", ["chat.py", "--no-menu", "--provider", provider, "--model", "m"]), \
-                patch.object(chat.auth, "ENV_FILE", os.devnull), \
+                patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=["hello", "quit"]), \
-                patch.object(chat, "make_client", return_value=(api, client, run_turn)), \
-                patch.object(chat, "check_key", return_value=None), \
-                patch.object(chat, "check_local_model"), \
-                patch.object(chat, "openrouter_free_requests", return_value=None), \
+                patch.object(app, "make_client", return_value=(api, client, run_turn)), \
+                patch.object(app, "check_key", return_value=None), \
+                patch.object(local, "check_local_model"), \
+                patch.object(app, "resolve_local", return_value=(local.OLLAMA.url, "m")), \
+                patch.object(app, "openrouter_free_requests", return_value=None), \
                 patch("builtins.print") as printed:
-            chat.main()
+            app.main()
         return "\n".join(" ".join(map(str, c.args)) for c in printed.call_args_list)
 
     def test_each_error_gets_a_helpful_message(self):
@@ -360,45 +450,45 @@ class DeckToolTests(unittest.TestCase):
         os.chdir(temp.name)
         self.addCleanup(os.chdir, previous)
         for target, value in [("cards", {}), ("unsaved", False)]:
-            patcher = patch.object(chat, target, value)
+            patcher = patch.object(tools, target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
 
     def test_save_deck_rules(self):
         with patch("builtins.print"):
-            self.assertIn("the deck is empty", chat.save_deck.call({"filename": "a.apkg"}))
-            chat.cards["hola", "es"] = ("<ol><li>hello</li></ol>", "src")
-            self.assertIn("must end in .apkg or .tsv", chat.save_deck.call({"filename": "a.txt"}))
+            self.assertIn("the deck is empty", tools.save_deck.call({"filename": "a.apkg"}))
+            tools.cards["hola", "es"] = ("<ol><li>hello</li></ol>", "src")
+            self.assertIn("must end in .apkg or .tsv", tools.save_deck.call({"filename": "a.txt"}))
             # Paths are reduced to a file name, so nothing is written outside this folder.
-            result = chat.save_deck.call({"filename": "../../escape.tsv"})
+            result = tools.save_deck.call({"filename": "../../escape.tsv"})
         self.assertIn("Saved 1 card(s)", result)
         self.assertTrue(os.path.exists("escape.tsv"))
-        self.assertFalse(chat.unsaved)
+        self.assertFalse(tools.unsaved)
 
     def test_remove_words_messages(self):
-        chat.cards.update({("chat", "fr"): ("cat", ""), ("chat", "en"): ("talk", ""),
+        tools.cards.update({("chat", "fr"): ("cat", ""), ("chat", "en"): ("talk", ""),
                            ("hola", "es"): ("hi", "")})
-        result = chat.remove_words.call({"words": ["chat", "hola", "nope"]})
+        result = tools.remove_words.call({"words": ["chat", "hola", "nope"]})
         self.assertIn("Removed: hola", result)
         self.assertIn("Not in the deck: nope", result)
         self.assertIn("Specify a language for: chat", result)
 
     def test_lookup_reports_network_errors_and_skips_blanks(self):
-        with patch.object(chat, "offline_db", None), \
-                patch.object(chat, "fetch_definitions",
-                             side_effect=chat.requests.ConnectionError("no network")), \
+        with patch.object(tools, "offline_db", None), \
+                patch.object(tools, "fetch_definitions",
+                             side_effect=tools.requests.ConnectionError("no network")), \
                 patch("time.sleep"), patch("builtins.print"):
-            result = chat.lookup_words.call({"words": ["hola", "  "], "lang": "es"})
+            result = tools.lookup_words.call({"words": ["hola", "  "], "lang": "es"})
         self.assertIn("hola: error (no network)", result)
         self.assertIn("Deck now has 0 word(s)", result)
 
     def test_commands_usage_and_interrupt(self):
         with patch("builtins.print") as printed:
-            chat.run_command("/save")
-            chat.run_command("/add")
-            chat.run_command("/remove ")
-            with patch.object(chat.lookup_words, "call", side_effect=KeyboardInterrupt):
-                self.assertFalse(chat.run_command("/add hola"))
+            commands.run_command("/save")
+            commands.run_command("/add")
+            commands.run_command("/remove ")
+            with patch.object(tools.lookup_words, "call", side_effect=KeyboardInterrupt):
+                self.assertFalse(commands.run_command("/add hola"))
         output = "\n".join(str(c.args[0]) for c in printed.call_args_list)
         self.assertIn("Usage: /save", output)
         self.assertIn("Usage: /add", output)
@@ -406,24 +496,25 @@ class DeckToolTests(unittest.TestCase):
         self.assertIn("stopped, 0 word(s) added so far", output)
 
     def test_data_commands(self):
-        import updates
-        with patch.object(chat, "offline_db", None), \
-                patch.object(updates, "show_languages") as show, \
-                patch.object(updates, "download_languages") as download, \
-                patch.object(updates, "update_languages") as update, \
-                patch.object(updates, "update_app", return_value=True) as app, \
+        from wikt2anki import app_update
+        from wikt2anki.dictionary import downloads
+        with patch.object(tools, "offline_db", None), \
+                patch.object(downloads, "show_languages") as show, \
+                patch.object(downloads, "download_languages") as download, \
+                patch.object(downloads, "update_languages") as update, \
+                patch.object(app_update, "update_app", return_value=True) as update_app, \
                 patch("os.path.exists", return_value=True), \
                 patch("builtins.print") as printed:
-            chat.run_command("/languages")
-            chat.run_command("/download")
-            chat.run_command("/download es fr")
-            chat.run_command("/update")
-            chat.run_command("/update es")
-            chat.run_command("/update app")
-        show.assert_called_once_with("wiktionary.db")
-        download.assert_called_once_with(["es", "fr"], "wiktionary.db")
+            commands.run_command("/languages")
+            commands.run_command("/download")
+            commands.run_command("/download es fr")
+            commands.run_command("/update")
+            commands.run_command("/update es")
+            commands.run_command("/update app")
+        show.assert_called_once_with(DEFAULT_DB)
+        download.assert_called_once_with(["es", "fr"], DEFAULT_DB)
         self.assertEqual([c.args[0] for c in update.call_args_list], [[], ["es"]])
-        app.assert_called_once()
+        update_app.assert_called_once()
         output = "\n".join(str(c.args[0]) for c in printed.call_args_list)
         self.assertIn("Usage: /download es", output)
         self.assertIn("You're in online mode", output)

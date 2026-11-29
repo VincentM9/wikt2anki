@@ -11,14 +11,17 @@ Use Python 3.10 or newer for the full installation, including chat mode.
 The easiest way is `run.py`, which works on Linux, macOS and Windows. The first time you use it, it creates a virtual environment in `.venv` and installs everything. After that it runs whatever you ask with that environment, so you never have to activate it:
 
 ```sh
-python run.py chat.py --provider local
-python run.py make_deck.py hello world serendipity
-python run.py -m unittest discover tests
+python run.py chat                          # chat with an AI that builds the deck
+python run.py deck hello world serendipity  # make a deck from a word list
+python run.py dictionary download es        # download a language for offline lookups
+python run.py -m unittest discover tests    # run the tests
 ```
+
+The commands used to be separate scripts (`chat.py`, `make_deck.py` and `offline.py`), and those names still work: `python run.py chat.py` is the same as `python run.py chat`. You can also run the commands without `run.py`, as `python -m wikt2anki chat`, if the requirements are installed.
 
 On Linux and macOS, use `python3` if `python` isn't found. If `requirements.txt` changes, `run.py` reinstalls the packages automatically. If creating the environment fails on Debian, Ubuntu or Mint, run `sudo apt install python3-venv` first.
 
-To update wikt2anki itself, type `/update app` in the chat or run `python offline.py update app`. If you cloned it with git, this downloads the latest version from GitHub. It never overwrites files you've edited: it stops and tells you instead. Restart the app afterwards.
+To update wikt2anki itself, type `/update app` in the chat or run `python run.py dictionary update app`. If you cloned it with git, this downloads the latest version from GitHub. It never overwrites files you've edited: it stops and tells you instead. Restart the app afterwards.
 
 Or install by hand:
 
@@ -26,12 +29,12 @@ Or install by hand:
 pip install -r requirements.txt
 ```
 
-`genanki` is only needed to write `.apkg` files, and `anthropic`, `openai`, `questionary` and `rich` are only needed for [chat mode](#chat-mode-let-an-ai-pick-the-words). If you only use `--tsv`, `requests` is enough.
+`genanki` is only needed to write `.apkg` files, and `anthropic`, `openai`, `questionary`, `rich` and `wordfreq` are only needed for [chat mode](#chat-mode-let-an-ai-pick-the-words). If you only use `deck --tsv`, `requests` is enough.
 
 ## Quick start
 
 ```sh
-python make_deck.py hello world serendipity
+python run.py deck hello world serendipity
 ```
 
 This writes `wiktionary.apkg`. To use it, double-click the file or use **File > Import** in Anki. The cards go into a deck called "Wiktionary Vocabulary".
@@ -40,13 +43,13 @@ This writes `wiktionary.apkg`. To use it, double-click the file or use **File > 
 
 ```sh
 # Words on the command line, custom output file
-python make_deck.py hello world serendipity -o words.apkg
+python run.py deck hello world serendipity -o words.apkg
 
 # Words from a file, French entries, custom deck name
-python make_deck.py -f words.txt --lang fr --deck "French vocab"
+python run.py deck -f words.txt --lang fr --deck "French vocab"
 
 # Plain-text import file instead of a .apkg
-python make_deck.py -f words.txt --tsv words.tsv
+python run.py deck -f words.txt --tsv words.tsv
 ```
 
 ### Word lists
@@ -77,21 +80,21 @@ You can give words on the command line and `--file` together.
 | `--legacy-guid-lang` | `en` | Language that uses the older note IDs when updating an existing `.apkg` deck (also available in chat mode) |
 | `--delay` | `0.5` | Seconds to wait between requests |
 | `--wiki` | `en` | Which Wiktionary to query. Only `en` works at present (see [Limitations](#limitations)) |
-| `--offline [DB]` | off | Look words up in a local database instead of online (see [Offline mode](#offline-mode)). `DB` defaults to `wiktionary.db` |
+| `--offline [DB]` | off | Look words up in a local database instead of online (see [Offline mode](#offline-mode)). `DB` defaults to `data/wiktionary.db` |
 
 ### Learning other languages
 
 `--lang` chooses which language's entry to read from the Wiktionary page. The definitions are always in English. For example, `--lang fr` looks up French words and gives English definitions:
 
 ```sh
-python make_deck.py chat chien maison --lang fr --deck "French vocab"
+python run.py deck chat chien maison --lang fr --deck "French vocab"
 ```
 
 This matters for words that exist in more than one language. Without `--lang fr`, `chat` would get the English entry ("to be engaged in informal conversation") instead of "cat".
 
 ## Chat mode: let an AI pick the words
 
-`chat.py` lets you describe what you want in plain language. The AI chooses suitable words, looks them up with the same Wiktionary code, and saves the deck when you ask it to. It works with Claude, OpenAI, Gemini or OpenRouter. You need an API key for one of them. OpenRouter's keys are free and give you access to free models (see [Free models with OpenRouter](#free-models-with-openrouter)):
+The `chat` command lets you describe what you want in plain language. The AI chooses suitable words, looks them up with the same Wiktionary code, and saves the deck when you ask it to. It works with Claude, OpenAI, Gemini or OpenRouter, which need an API key, or with a [local model](#local-models-no-api-key), which doesn't. OpenRouter's keys are free and give you access to free models (see [Free models with OpenRouter](#free-models-with-openrouter)):
 
 | Provider | Environment variable | Get a key | Default model |
 |---|---|---|---|
@@ -103,14 +106,14 @@ This matters for words that exist in more than one language. Without `--lang fr`
 Start the chat:
 
 ```sh
-python run.py chat.py      # or: python chat.py
+python run.py chat
 ```
 
 In a terminal, you choose everything with arrow-key menus. Use ↑/↓ and Enter to choose, and ← to go back to the previous menu:
 
-1. **Mode:** look words up online on Wiktionary, or offline in your `wiktionary.db` (see [offline mode](#offline-mode)). Offline is greyed out until the database exists.
-2. **Provider:** Claude, OpenAI, Gemini or a local model. The menu shows which providers already have a key set in the environment.
-3. **Model:** only for local models. You pick from the models your server has installed.
+1. **Mode:** look words up online on Wiktionary, or offline in your `data/wiktionary.db` (see [offline mode](#offline-mode)). Offline is greyed out until the database exists.
+2. **Provider:** Claude, OpenAI, Gemini, OpenRouter or **Local models**. The menu shows which providers already have a key set in the environment.
+3. **Model:** for OpenRouter and local models. Local models are grouped by the server they're on (see [Local models](#local-models-no-api-key)).
 
 Then paste your API key if one is needed. It stays hidden while you paste it. The chat opens with the Anki logo and a summary of your choices.
 
@@ -141,8 +144,8 @@ $env:GEMINI_API_KEY = "your-key"     # macOS/Linux: export GEMINI_API_KEY=your-k
 If more than one key is set and you don't use the menus, the script uses Claude, then OpenAI, then Gemini, then OpenRouter. You can also choose the provider and model yourself:
 
 ```powershell
-python chat.py --provider gemini
-python chat.py --provider openai --model gpt-5-mini
+python run.py chat --provider gemini
+python run.py chat --provider openai --model gpt-5-mini
 ```
 
 ### Free models with OpenRouter
@@ -155,9 +158,9 @@ python chat.py --provider openai --model gpt-5-mini
 Without the menus:
 
 ```sh
-python chat.py --login                                                   # browser login
-python chat.py --provider openrouter                                     # openrouter/free
-python chat.py --provider openrouter --model google/gemma-4-31b-it:free  # a specific free model
+python run.py chat --login                                                   # browser login
+python run.py chat --provider openrouter                                     # openrouter/free
+python run.py chat --provider openrouter --model google/gemma-4-31b-it:free  # a specific free model
 ```
 
 - **Model menu:** lists the free models that can use tools, which chat mode needs. The list is read from OpenRouter each time, so it's always current.
@@ -169,16 +172,73 @@ Paid OpenRouter models work too. Use `--model` with any model ID from [openroute
 
 ### Local models (no API key)
 
-You can also run a model on your own computer through any OpenAI-compatible server, such as [Ollama](https://ollama.com), llama.cpp, LM Studio or Foundry Local. Nothing is sent to an AI company and there's no usage cost:
+You can also run a model on your own computer. Nothing is sent to an AI company and there's no usage cost. Choose **Local models** in the provider menu, and the model menu lists every model on every local server it finds, one section per server:
 
-```sh
-ollama pull gemma4:e4b
-python chat.py --provider local --model gemma4:e4b
-python chat.py --provider local --model gemma4:e4b --offline     # no internet needed at all
-python chat.py --provider local --base-url http://localhost:8080/v1 --model my-model   # other servers
+```
+› Model (↑/↓ move · Enter choose · ← back)
+   ── Ollama  localhost:11434
+ » gemma4:e4b
+   qwen3.6:latest
+   ── LM Studio  localhost:1234
+   google/gemma-4-e4b  (loaded)
+   qwen/qwen3.5-9b
+   ── llama.cpp  localhost:8080
+   - server not running (run: llama-server -m MODEL.gguf)
 ```
 
-`--base-url` defaults to Ollama's address, `http://localhost:11434/v1`. If the server doesn't list the model you asked for, the script warns you and shows which models it has. Small models are less reliable at choosing and calling the lookup tools than the cloud providers.
+It looks for these servers on their usual addresses:
+
+| Server | Address | If it's installed but not running |
+|---|---|---|
+| [Ollama](https://ollama.com) | `localhost:11434` | run `ollama serve` |
+| [LM Studio](https://lmstudio.ai) | `localhost:1234` | open LM Studio and start its server in the **Developer** tab (it's off by default) |
+| [llama.cpp](https://github.com/ggml-org/llama.cpp) | `localhost:8080` | run `llama-server -m MODEL.gguf` |
+| [Jan](https://jan.ai) | `localhost:1337` | start its Local API Server in Settings |
+| [vLLM](https://docs.vllm.ai) | `localhost:8000` | run `vllm serve MODEL` |
+| [KoboldCpp](https://github.com/LostRuins/koboldcpp) | `localhost:5001` | start it and load a model |
+| [GPT4All](https://www.nomic.ai/gpt4all) | `localhost:4891` | turn on **Enable Local API Server** in its settings |
+| [text-generation-webui](https://github.com/oobabooga/text-generation-webui) | `localhost:5000` | start it with `--api` |
+
+- **Running servers** list their models. Models that are already loaded into memory are marked `(loaded)` and come first; they answer straight away, while others are loaded when first used, which can take a while. Embedding models are left out, since they can't chat.
+- **Servers that are installed but not running** get a greyed-out line saying how to start them. Servers that aren't installed aren't shown.
+- **Other servers:** add any OpenAI-compatible server with `--base-url`. It gets its own section at the top.
+
+Without the menus:
+
+```sh
+python run.py chat --provider local                        # the first running server's (loaded) model
+python run.py chat --provider local --model gemma4:e4b     # whichever server has this model
+python run.py chat --provider local --model gemma4:e4b --offline   # no internet needed for lookups
+python run.py chat --base-url http://localhost:8080/v1 --model my-model   # a specific server
+```
+
+If no server has the model you asked for, the script warns you and shows which models there are. Small models are less reliable at choosing and calling the tools than the cloud providers: they sometimes give up early, or say they've added words without calling the lookup tool. `/list` always shows what's really in the deck.
+
+The model itself doesn't need internet: the lookups are done by wikt2anki, so a local model gets online Wiktionary definitions like any other model.
+
+### Word frequency
+
+Every model, including local ones, can check how common words are. The data comes from [wordfreq](https://github.com/rspeer/wordfreq), which is installed with the other requirements and works offline for about 40 languages, including English, French, Spanish, German, Japanese and Chinese. You can ask for things like:
+
+- "the 30 most common Spanish verbs"
+- "which of these words are worth learning first: ..."
+- "French words for food, but only common ones"
+
+wordfreq's data was collected up to 2021 and isn't updated any more, so very new words show up as rare. Checking single Japanese or Chinese words needs extra packages (`mecab-python3`/`ipadic` or `jieba`); lists of the most common words work without them.
+
+### Web search
+
+Every model, including local ones, can also search the web and read web pages. This is for things the dictionary and frequency lists can't answer, for example:
+
+- "find the vocabulary list for chapter 3 of Assimil Spanish and add those words"
+- "what slang do Mexican teenagers use for 'cool'?"
+- "search for the RAE's list of the most common Spanish words"
+
+The chat shows each search and page as it happens (`searching the web: ...`, `reading https://...`). Searches use [Exa](https://exa.ai)'s free hosted search, and pages are read with [Jina Reader](https://jina.ai/reader), falling back to Exa if Jina can't get a page. Neither needs an account or an API key. Both are free services with rate limits, so a search can occasionally fail; the AI is told why and passes it on. Long pages are sent to the AI 8,000 characters at a time, so small models aren't flooded.
+
+The search query and page addresses are sent to Exa and Jina. Only public web addresses are allowed, never addresses on your computer or home network. To turn web access off, use `--no-web`.
+
+This code is adapted from the web channel of [Agent Reach](https://github.com/Panniantong/Agent-Reach) (MIT License) and lives in `wikt2anki/web/`.
 
 Here is a real session with Gemini:
 
@@ -212,7 +272,7 @@ You can also change the deck yourself with commands. They don't use the AI, so t
 | Command | What it does |
 |---|---|
 | `/add es: hola, gracias, buenos días` | Look up words and add them. The prefix (`es:`, `fr:`, ...) picks the language; without one, `/add` uses the language of the last lookup. |
-| `/add words.txt` | Add every word in a text file, one per line, like `make_deck.py -f`. This is the way to add hundreds of words: asking the AI for that many in one message works badly. |
+| `/add words.txt` | Add every word in a text file, one per line, like `deck -f`. This is the way to add hundreds of words: asking the AI for that many in one message works badly. |
 | `/remove gracias` | Remove words (`/remove es: hola` if the word is in the deck in more than one language). |
 | `/list` | Show the words in the deck. |
 | `/save words.apkg` | Save the deck as an Anki package, or as `.tsv`. |
@@ -231,10 +291,10 @@ Each language comes from English Wiktionary, so the definitions are always in En
 
 ```sh
 /download es                          # in the chat; also /download Spanish, /download Galician
-python offline.py download es fr      # from the command line
+python run.py dictionary download es fr      # from the command line
 ```
 
-This downloads the language's file from kaikki.org with a progress bar and adds it to `wiktionary.db`. Spanish is about 100 MB and takes under a minute; English is about 530 MB. The downloaded file is deleted afterwards, because the database holds the data. Downloading a language you already have does nothing, so you can't fetch the same data twice by accident.
+This downloads the language's file from kaikki.org with a progress bar and adds it to `data/wiktionary.db`. Spanish is about 100 MB and takes under a minute; English is about 530 MB. The downloaded file is deleted afterwards, because the database holds the data. Downloading a language you already have does nothing, so you can't fetch the same data twice by accident.
 
 **2. Check for updates now and then.** kaikki.org refreshes its data regularly. The `dumps` table in the database remembers the date of the data you installed, so the app can compare it with kaikki.org's without downloading anything:
 
@@ -244,9 +304,9 @@ This downloads the language's file from kaikki.org with a progress bar and adds 
 /update es fr                         # update only these
 ```
 
-The same commands work as `python offline.py languages` and `python offline.py update`. If an update fails or you cancel it with Ctrl+C, the language keeps its old data.
+The same commands work as `python run.py dictionary languages` and `python run.py dictionary update`. If an update fails or you cancel it with Ctrl+C, the language keeps its old data.
 
-Languages you built before dates were recorded show "date unknown" until you update them. If their kaikki file is still in the folder and matches the current one on kaikki.org, the date is filled in automatically.
+Languages you built before dates were recorded show "date unknown" until you update them. If their kaikki file is still in the `data` folder and matches the current one on kaikki.org, the date is filled in automatically.
 
 <details>
 <summary>Building from a file yourself</summary>
@@ -254,7 +314,7 @@ Languages you built before dates were recorded show "date unknown" until you upd
 You can also download a file from kaikki.org yourself and build it, for example the all-language extract `raw-wiktextract-data.jsonl.gz` (about 3 GB) from the [raw data page](https://kaikki.org/dictionary/rawdata.html):
 
 ```sh
-python offline.py build raw-wiktextract-data.jsonl.gz --lang fr --lang en
+python run.py dictionary build raw-wiktextract-data.jsonl.gz --lang fr --lang en
 ```
 
 A filtered rebuild replaces the requested languages only. If any requested language has no usable entries or the input can't be read completely, the rebuild fails and the previous entries are kept. Without `--lang`, the file replaces the entire database. Languages built this way have no recorded date.
@@ -264,10 +324,10 @@ A filtered rebuild replaces the requested languages only. If any requested langu
 **3. Use `--offline`:**
 
 ```sh
-python offline.py lookup pomme --lang fr                          # quick check
-python make_deck.py chat pomme maison --lang fr --offline
-python chat.py --offline                                          # the AI still needs internet,
-python chat.py --offline --provider local                         # unless you use a local model
+python run.py dictionary lookup pomme --lang fr                          # quick check
+python run.py deck chat pomme maison --lang fr --offline
+python run.py chat --offline                                          # the AI still needs internet,
+python run.py chat --offline --provider local                         # unless you use a local model
 ```
 
 If a language isn't in your database, its words are looked up on online Wiktionary instead, and the chat says so. The mode menu shows which languages your database has.
@@ -278,7 +338,7 @@ Offline cards are a little different from online ones:
 - **Capitalisation:** if a word isn't found as typed, the lookup tries other capitalisations, so `haus` finds `Haus`.
 - **Up to date:** the data is only as current as your download. `/languages` shows how old it is and whether kaikki.org has newer data.
 
-`wiktionary.db` and the downloaded file are large, so keep them out of git.
+`data/wiktionary.db` and the downloaded files are large. `.gitignore` keeps them out of git. Older versions kept `wiktionary.db` in the project folder itself; it's moved into `data/` automatically the next time you run a command. To keep the data somewhere else, set the `WIKT2ANKI_DATA` environment variable to a folder.
 
 ## Output
 
@@ -307,6 +367,40 @@ Running with and without `--reverse` uses two different note types. Pick one set
 
 For same-spelling words in multiple languages, use `.apkg` for repeat imports. TSV has no note IDs: select **Duplicate** for existing notes when importing a new multilingual TSV to keep both entries.
 
+## Project layout
+
+```
+run.py                  sets up .venv and runs a command: chat, deck or dictionary
+requirements.txt
+data/                   the offline dictionary (wiktionary.db), not in git
+tests/                  unit and end-to-end tests: python run.py -m unittest discover tests
+wikt2anki/
+  __main__.py           python -m wikt2anki <command>
+  deck.py               the deck command
+  cards.py              writing .apkg and .tsv files
+  paths.py              where the data and .env are kept
+  app_update.py         /update app
+  chat/                 the chat command
+    app.py                start-up and the chat loop
+    tools.py              the deck being built and the tools the AI can call
+    commands.py           /add, /remove, /save, ...
+    providers.py          Claude, OpenAI, Gemini, OpenRouter: clients, keys, tool loops
+    local.py              finding local model servers
+    auth.py               the .env file and OpenRouter browser login
+    tui.py                arrow-key menus and the welcome screen
+  dictionary/           where definitions and word data come from
+    wiktionary.py         online lookups
+    offline.py            the offline database
+    downloads.py          kaikki.org downloads and updates
+    frequency.py          word frequencies (wordfreq)
+    cli.py                the dictionary command
+  web/                  web search and page reading (adapted from Agent Reach)
+    exa.py                search
+    reader.py             reading pages
+    urls.py               only public addresses are allowed
+    common.py             errors and size-capped requests
+```
+
 ## Limitations
 
 - **Definitions come only from English Wiktionary.** The script uses Wiktionary's REST definition API, which exists only on en.wiktionary.org. Other wikis respond with HTTP 501, so `--wiki fr` and similar values make every word fail.
@@ -317,3 +411,5 @@ For same-spelling words in multiple languages, use `.apkg` for repeat imports. T
 ## Acknowledgements
 
 All definitions and examples come from [Wiktionary](https://www.wiktionary.org/) under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). Each card's Source field links back to its page. If you share a deck made with this script, keep that attribution.
+
+Word frequencies come from [wordfreq](https://github.com/rspeer/wordfreq) by Robyn Speer. The web search code in `wikt2anki/web/` is adapted from [Agent Reach](https://github.com/Panniantong/Agent-Reach), MIT License; its license is in `wikt2anki/web/LICENSE-agent-reach`.

@@ -1,11 +1,12 @@
-"""Arrow-key menus and the welcome screen for chat.py.
+"""Arrow-key menus and the welcome screen for the chat.
 
-Only imported when chat.py runs in an interactive terminal, so `questionary` and
+Only imported when the chat runs in an interactive terminal, so `questionary` and
 `rich` are needed for the menus but not for --no-menu, piped input or tests.
 """
 
 import os
 import sys
+from typing import NamedTuple
 
 import questionary
 from prompt_toolkit.keys import Keys
@@ -63,7 +64,7 @@ def choose_mode(db_path, default=None, back=False):
     label = "Offline  look words up in your local database"
     disabled = None
     if os.path.exists(db_path):
-        import offline as offline_db
+        from ..dictionary import offline as offline_db
         try:
             names = [offline_db.language_name(c) for c in offline_db.languages(db_path)]
             label = f"Offline  local database: {', '.join(names)} (other languages online)"
@@ -80,12 +81,13 @@ def choose_mode(db_path, default=None, back=False):
 def choose_provider(providers, default=None, back=False):
     """`providers` maps name -> (API key variable or None, default model)."""
     labels = {"claude": "Claude", "openai": "OpenAI", "gemini": "Gemini",
-              "openrouter": "OpenRouter", "local": "Local"}
+              "openrouter": "OpenRouter", "local": "Local models"}
     notes = {"openrouter": "free models available",
-             "local": "Ollama or another server on this computer"}
+             "local": "on this computer: Ollama, LM Studio, llama.cpp, ..."}
+    width = max(len(labels.get(name, name)) for name in providers) + 2
     choices = []
     for name, (env, model) in providers.items():
-        label = f"{labels.get(name, name):<11}"
+        label = f"{labels.get(name, name):<{width}}"
         if env:
             label += model
         if name in notes:
@@ -97,12 +99,33 @@ def choose_provider(providers, default=None, back=False):
     return _select("Provider", choices, default, back)
 
 
+class ModelGroup(NamedTuple):
+    """A section of the model menu, e.g. one local server and its models."""
+    title: str
+    models: list  # model IDs or (label, value) pairs
+    problem: str = None  # shown greyed out instead, e.g. "server not running"
+    hint: str = None  # what to do about the problem
+
+
 def choose_model(models, default=None, back=False):
-    """Pick a model. Each entry is a model ID or a (label, model ID) pair."""
-    choices = [questionary.Choice(m[0], value=m[1]) if isinstance(m, tuple) else m
-               for m in models]
-    ids = [m[1] if isinstance(m, tuple) else m for m in models]
-    return _select("Model", choices, default if default in ids else None, back)
+    """Pick a model. Each entry is a model ID, a (label, value) pair or a ModelGroup."""
+    choices, values = [], []
+
+    def add(model):
+        label, value = model if isinstance(model, tuple) else (model, model)
+        choices.append(questionary.Choice(label, value=value))
+        values.append(value)
+
+    for entry in models:
+        if isinstance(entry, ModelGroup):
+            choices.append(questionary.Separator(f"── {entry.title}"))
+            if entry.problem:
+                choices.append(questionary.Choice(entry.problem, disabled=entry.hint or True))
+            for model in entry.models:
+                add(model)
+        else:
+            add(entry)
+    return _select("Model", choices, default if default in values else None, back)
 
 
 def setup(db_path, providers, list_models, sign_in_choices, offline=None, provider=None,

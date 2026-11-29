@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlparse
 
-import auth
+from wikt2anki.chat import auth
 
 
 class EnvFileTests(unittest.TestCase):
