@@ -1,27 +1,19 @@
-#!/usr/bin/env python3
-"""Look up Wiktionary definitions offline, from a kaikki.org (wiktextract) download.
+"""The offline dictionary: Wiktionary entries from kaikki.org (wiktextract) in SQLite.
 
-Build a small lookup database once, then pass --offline to make_deck.py or chat.py:
-
-    python offline.py build raw-wiktextract-data.jsonl.gz --lang fr --lang en
-    python make_deck.py chat pomme --lang fr --offline
-    python offline.py lookup pomme --lang fr      # quick check
-
-The download comes from https://kaikki.org/dictionary/rawdata.html (all languages) or a
-single-language page such as https://kaikki.org/dictionary/French/ (smaller, faster to build).
+downloads.py fetches a language's file from kaikki.org and calls build(); lookups then
+work without internet. See cli.py for the `dictionary` command.
 """
 
-import argparse
 import gzip
 import io
 import json
 import os
 import sqlite3
-import sys
 import time
 from contextlib import closing
 
-DEFAULT_DB = "wiktionary.db"
+from ..paths import DEFAULT_DB
+
 MAX_EXAMPLES = 2
 
 # wiktextract's part-of-speech codes, spelled the way Wiktionary's own headings are.
@@ -71,6 +63,7 @@ def build(dump_path, db_path=DEFAULT_DB, langs=None, progress=None):
     progress is printed.
     """
     _languages.pop(db_path, None)  # the set of languages may change
+    os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     with closing(sqlite3.connect(db_path)) as db, db:
         return _build(db, dump_path, langs, progress)
 
@@ -141,7 +134,7 @@ def connect(db_path=DEFAULT_DB):
     if db_path not in _connections:
         if not os.path.exists(db_path):
             raise FileNotFoundError(
-                f"{db_path} not found. Build it first: python offline.py build <kaikki file> --lang ...")
+                f"{db_path} not found. Download a language first: python run.py dictionary download es")
         # check_same_thread=False: the chat's tool runner may call lookups from another thread.
         _connections[db_path] = sqlite3.connect(db_path, check_same_thread=False)
     return _connections[db_path]
@@ -160,7 +153,6 @@ def language_name(code):
     return LANGUAGE_NAMES.get(code, code)
 
 
-
 def languages(db_path=DEFAULT_DB):
     """Language codes in the database, e.g. ["en", "fr"]. Cached per database."""
     if db_path not in _languages:
@@ -170,7 +162,7 @@ def languages(db_path=DEFAULT_DB):
 
 
 def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAULT_DB):
-    """Offline twin of make_deck.fetch_definitions: [(part_of_speech, definition, [examples])]."""
+    """Offline twin of wiktionary.fetch_definitions: [(part_of_speech, definition, [examples])]."""
     db = connect(db_path)
     rows = db.execute("SELECT pos, senses FROM entries WHERE lang_code = ? AND word = ? "
                       "ORDER BY rowid", (lang, word)).fetchall()
@@ -187,67 +179,3 @@ def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAUL
             if len(results) >= max_defs:
                 return results
     return results
-
-
-def main():
-    p = argparse.ArgumentParser(description="Offline Wiktionary lookups from a kaikki.org download.")
-    sub = p.add_subparsers(dest="command", required=True)
-    b = sub.add_parser("build", help="build the lookup database from a kaikki.org .jsonl or .jsonl.gz file")
-    b.add_argument("dump", help="path to the kaikki.org download")
-    b.add_argument("-l", "--lang", action="append",
-                   help="language code to include (repeatable, e.g. --lang fr --lang en); default: all")
-    b.add_argument("--db", default=DEFAULT_DB, help=f"database to write (default: {DEFAULT_DB})")
-    q = sub.add_parser("lookup", help="print a word's definitions from the database")
-    q.add_argument("word")
-    q.add_argument("-l", "--lang", default="en")
-    q.add_argument("-n", "--max-defs", type=int, default=5)
-    q.add_argument("--db", default=DEFAULT_DB)
-    s = sub.add_parser("languages", help="show downloaded languages and whether kaikki.org "
-                                         "has newer data")
-    d = sub.add_parser("download", help="download languages from kaikki.org and add them, "
-                                        "e.g. download es Galician")
-    d.add_argument("languages", nargs="+", help="language codes or names")
-    u = sub.add_parser("update", help="update downloaded languages (all by default), or "
-                                      "'update app' to update wikt2anki from GitHub")
-    u.add_argument("languages", nargs="*", help="language codes or names, or 'app'")
-    for cmd in (s, d, u):
-        cmd.add_argument("--db", default=DEFAULT_DB)
-    args = p.parse_args()
-
-    if args.command in ("languages", "download", "update"):
-        import updates  # needs rich, which only these commands use
-        if args.command == "languages":
-            updates.show_languages(args.db)
-        elif args.command == "download":
-            updates.download_languages(args.languages, args.db)
-        elif args.languages == ["app"]:
-            updates.update_app()
-        else:
-            updates.update_languages(args.languages, args.db)
-        return
-
-    if args.command == "build":
-        if not args.lang:
-            print("No --lang given: including every language. This takes much longer and makes "
-                  "a much bigger database.", file=sys.stderr)
-        try:
-            kept, counts = build(args.dump, args.db, args.lang)
-        except ValueError as e:
-            sys.exit(str(e))
-        print(f"Saved {kept:,} entries to {args.db}: "
-              + ", ".join(f"{code} {n:,}" for code, n in counts))
-    else:
-        try:
-            defs = fetch_definitions(args.word, args.lang, args.max_defs, db_path=args.db)
-        except FileNotFoundError as e:
-            sys.exit(str(e))
-        if not defs:
-            sys.exit(f"No '{args.lang}' entry for {args.word!r} in {args.db}.")
-        for pos, gloss, exs in defs:
-            print(f"{pos}: {gloss}")
-            for e in exs:
-                print(f"    “{e}”")
-
-
-if __name__ == "__main__":
-    main()

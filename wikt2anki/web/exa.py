@@ -1,0 +1,88 @@
+"""Web search through Exa's free hosted MCP server, which needs no API key.
+
+Adapted from Agent Reach (agent_reach/channels/web.py), MIT License, see LICENSE-agent-reach.
+"""
+
+import json
+import re
+
+from .common import WebError, fetch
+
+EXA_MCP = "https://mcp.exa.ai/mcp"
+_HEADER = re.compile(r"^(Title|URL|Published|Author):\s*(.*)$")
+_LIMIT = re.compile(
+    r"\b429\b|rate[ _-]?limit|too many requests|\bquota\b|"
+    r"(?:usage|request|daily|monthly|free)[ _-]+limit|"
+    r"(?:credit|credits|balance).{0,40}(?:exhaust|deplet|insufficient|exceed|reach)|"
+    r"(?:out of|insufficient|exhausted).{0,20}credits?",
+    re.IGNORECASE,
+)
+
+
+def _exa_error(text, code=None):
+    if code in (-32602, "-32602"):
+        return WebError("bad_input", f"Exa rejected the request: {text[:300]}")
+    if code in (429, "429") or _LIMIT.search(text):
+        return WebError("rate_limited", f"Exa: {text[:300]}",
+                        "Exa's free search limit was reached; wait before trying again")
+    return WebError("unavailable", f"Exa: {text[:300]}")
+
+
+def exa_call(tool, arguments, timeout=30):
+    """Call one tool on Exa's hosted MCP server and return its text."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                       "params": {"name": tool, "arguments": arguments}})
+    raw = fetch(EXA_MCP, timeout=timeout, data=body.encode("utf-8"),
+                headers={"Content-Type": "application/json",
+                         "Accept": "application/json, text/event-stream"})
+    # The reply is either plain JSON or server-sent events whose last "data:" line is it.
+    payloads = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
+    try:
+        message = json.loads(payloads[-1] if payloads else raw)
+    except ValueError:
+        raise WebError("unavailable", "Exa sent a reply that isn't JSON") from None
+    if "error" in message:
+        error = message["error"]
+        raise _exa_error(str(error.get("message", error)), error.get("code"))
+    result = message.get("result") or {}
+    text = "\n".join(c.get("text", "") for c in result.get("content", [])
+                     if c.get("type") == "text")
+    if result.get("isError"):
+        raise _exa_error(text)
+    return text
+
+
+def parse_results(text):
+    """Split Exa's "Title: / URL: / Published: / Author:" blocks into dicts with those
+    keys (lowercase, None when missing) plus "text"."""
+    results = []
+    for block in re.split(r"\n(?=Title: )", "\n" + text.strip()):
+        block = block.strip()
+        if not block.startswith("Title:"):
+            continue
+        fields, lines = {}, block.splitlines()
+        i = 0
+        while i < len(lines) and (match := _HEADER.match(lines[i])):
+            value = match.group(2).strip()
+            fields[match.group(1).lower()] = None if value in ("", "N/A") else value
+            i += 1
+        body = [line for line in lines[i:] if line.strip() not in ("Highlights:", "Text:")]
+        results.append({"title": fields.get("title"), "url": fields.get("url"),
+                        "published": fields.get("published"), "author": fields.get("author"),
+                        "text": "\n".join(body).strip()})
+    return results
+
+
+def search(query, limit=5, timeout=30):
+    """Search the web. Returns up to `limit` dicts with title, url, published and text."""
+    query = (query or "").strip()
+    if not query:
+        raise WebError("bad_input", "the search query is empty")
+    limit = max(1, min(int(limit), 10))
+    text = exa_call("web_search_exa", {"query": query, "objective": query,
+                                       "numResults": limit}, timeout)
+    results = parse_results(text)
+    if not results and text.strip():
+        # Don't report a reply we couldn't read as "no results".
+        raise WebError("unavailable", "Exa's reply had no results in a recognizable format")
+    return results[:limit]

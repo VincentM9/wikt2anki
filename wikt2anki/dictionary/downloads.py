@@ -1,18 +1,16 @@
-"""Download and update offline dictionary data from kaikki.org, and update the app itself.
+"""Download and update the offline dictionary's languages from kaikki.org.
 
 kaikki.org publishes English Wiktionary as one file per word language, e.g. the Spanish
-words with their English definitions. Installing a language downloads its file, adds its
-entries to wiktionary.db and records the file's date in the database's `dumps` table, so
-the app can tell when kaikki.org has a newer one. Used by chat.py (/languages,
-/download, /update) and offline.py (languages, download, update).
+words with their English definitions. Installing a language downloads its file into
+data/, adds its entries to wiktionary.db and records the file's date in the database's
+`dumps` table, so the app can tell when kaikki.org has a newer one. Used by the chat
+(/languages, /download, /update) and the `dictionary` command.
 """
 
 import gzip
 import json
 import os
-import shutil
 import sqlite3
-import subprocess
 from contextlib import closing
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -24,11 +22,9 @@ from rich.progress import (BarColumn, DownloadColumn, Progress, TaskProgressColu
                            TextColumn, TimeRemainingColumn, TransferSpeedColumn)
 from rich.table import Table
 
-import offline
+from . import offline
 
 KAIKKI = "https://kaikki.org/dictionary/"
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-APP_PAGE = "https://github.com/VincentM9/wikt2anki"
 console = Console(highlight=False)
 http = requests.Session()
 http.headers["User-Agent"] = "wikt2anki (https://github.com/VincentM9/wikt2anki)"
@@ -132,9 +128,11 @@ def record(db_path, code, name, info, entries):
                     datetime.now(timezone.utc).isoformat(), entries))
 
 
-def adopt_existing_file(db_path, code, name, info, folder="."):
+def adopt_existing_file(db_path, code, name, info, folder=None):
     """Record the date of a language installed before dates were kept, if its kaikki file
-    is still in `folder` and has the same size as kaikki.org's current one (same version)."""
+    is still in `folder` (the database's folder by default) and has the same size as
+    kaikki.org's current one (same version)."""
+    folder = folder or os.path.dirname(os.path.abspath(db_path))
     path = os.path.join(folder, f"kaikki.org-dictionary-{name.replace(' ', '')}.jsonl.gz")
     if info["size"] and os.path.exists(path) and os.path.getsize(path) == info["size"]:
         with closing(sqlite3.connect(db_path)) as db:
@@ -249,9 +247,12 @@ def language_code_in(path):
     raise ValueError(f"{os.path.basename(path)} has no entries with a language code")
 
 
-def install(code, name, db_path=offline.DEFAULT_DB, remote=None, folder="."):
-    """Download a language's kaikki file and (re)build its entries. Returns the code."""
+def install(code, name, db_path=offline.DEFAULT_DB, remote=None, folder=None):
+    """Download a language's kaikki file (into the database's folder unless `folder` is
+    given) and (re)build its entries. Returns the code."""
     remote = remote or remote_info(name)
+    folder = folder or os.path.dirname(os.path.abspath(db_path))
+    os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, f"kaikki.org-dictionary-{name.replace(' ', '')}.jsonl.gz")
     console.print(f"[bold]{name}[/bold]: downloading {mb(remote['size'])} from kaikki.org "
                   f"(data from {when(remote['modified'])})")
@@ -345,57 +346,3 @@ def update_languages(args, db_path=offline.DEFAULT_DB):
             return
         except (ValueError, OSError, requests.RequestException) as e:
             console.print(f"[red]✗ {name}: {e}. It keeps its old data.[/red]")
-
-
-# ----- Updating the app -----------------------------------------------------------------
-
-def _git(*args, check=True):
-    return subprocess.run(["git", *args], cwd=APP_DIR, capture_output=True, text=True,
-                          check=check)
-
-
-def update_app():
-    """Update this copy of wikt2anki from GitHub with a fast-forward `git pull`.
-
-    Returns True if new code was installed (the app must be restarted to use it).
-    """
-    if not shutil.which("git") or not os.path.isdir(os.path.join(APP_DIR, ".git")):
-        console.print(f"This copy wasn't installed with git, so it can't update itself. "
-                      f"Download the latest version from {APP_PAGE}")
-        return False
-    try:
-        upstream = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}").stdout.strip()
-    except subprocess.CalledProcessError:
-        branch = _git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
-        console.print(f"[red]✗ The branch '{branch}' doesn't track a branch on GitHub,[/red] so "
-                      "there's nothing to update from.")
-        return False
-    with console.status("Checking GitHub for updates ..."):
-        fetched = _git("fetch", "--quiet", check=False)
-    if fetched.returncode:
-        console.print(f"[red]✗ Couldn't reach GitHub:[/red] {fetched.stderr.strip()}")
-        return False
-    behind = int(_git("rev-list", "--count", "HEAD..@{u}").stdout)
-    ahead = int(_git("rev-list", "--count", "@{u}..HEAD").stdout)
-    if not behind:
-        console.print(f"[green]✓ wikt2anki is up to date[/green] ({upstream}).")
-        return False
-    if ahead:
-        console.print(f"[red]✗ Your copy has {ahead} commit(s) that aren't on GitHub[/red], so "
-                      "it can't be updated automatically. Merge it with git yourself.")
-        return False
-    changed = _git("status", "--porcelain", "--untracked-files=no").stdout.strip()
-    if changed:
-        console.print("[red]✗ You've edited these files, so the update would overwrite your "
-                      "changes:[/red]\n" + changed +
-                      "\nCommit or undo the changes (git stash), then try again.")
-        return False
-    log = _git("log", "--format=  %h %s (%cr)", "HEAD..@{u}").stdout.rstrip()
-    console.print(f"{behind} update(s) available from {upstream}:\n{log}")
-    merged = _git("merge", "--ff-only", "--quiet", "@{u}", check=False)
-    if merged.returncode:
-        console.print(f"[red]✗ The update failed:[/red] {merged.stderr.strip()}")
-        return False
-    console.print("[green]✓ wikt2anki was updated.[/green] Quit and start it again to use the "
-                  "new version (run.py installs any new requirements automatically).")
-    return True
