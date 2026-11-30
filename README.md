@@ -338,7 +338,9 @@ Offline cards are a little different from online ones:
 - **Capitalisation:** if a word isn't found as typed, the lookup tries other capitalisations, so `haus` finds `Haus`.
 - **Up to date:** the data is only as current as your download. `/languages` shows how old it is and whether kaikki.org has newer data.
 
-`data/wiktionary.db` and the downloaded files are large. `.gitignore` keeps them out of git. Older versions kept `wiktionary.db` in the project folder itself; it's moved into `data/` automatically the next time you run a command. To keep the data somewhere else, set the `WIKT2ANKI_DATA` environment variable to a folder.
+`data/wiktionary.db` and the downloaded files are large. `.gitignore` keeps them out of git. To keep the data somewhere else, set the `WIKT2ANKI_DATA` environment variable to a folder.
+
+Older versions kept `wiktionary.db` in the project folder. The first command that uses the new default database copies the committed data into it using SQLite. This requires disk space for a second copy. Commands that explicitly select the original file continue to use it. After migration, the two databases update independently.
 
 ## Output
 

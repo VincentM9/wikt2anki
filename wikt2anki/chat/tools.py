@@ -267,16 +267,19 @@ def read_web_page(url: str, start: int = 0) -> str:
         start: Character to start from, to read the next part of a long page.
     """
     print(f"  reading {url}")
+    start = max(0, start)
+    end = start + PAGE_CHARS
     try:
-        page = web.read_page(url)
+        # Fetch past the boundary: Exa returns a prefix and can trim trailing whitespace.
+        # Allow two UTF-16 units per character for pages containing supplementary characters.
+        page = web.read_page(url, max_characters=2 * (end + PAGE_CHARS))
     except web.WebError as e:
         return f"Couldn't read the page: {e}"
-    text, start = page["text"], max(0, start)
-    part = text[start:start + PAGE_CHARS]
+    text = page["text"]
+    part = text[start:end]
     header = f"{page['title'] or '(no title)'}\n{page['url']}\n"
-    if start + PAGE_CHARS < len(text):
-        part += (f"\n\n[Characters {start}-{start + len(part)} of {len(text)}. "
-                 f"Call again with start={start + PAGE_CHARS} for more.]")
+    if end < len(text):
+        part += f"\n\n[Call again with start={end} for more.]"
     return header + "\n" + part
 
 

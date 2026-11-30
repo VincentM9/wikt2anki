@@ -53,9 +53,14 @@ def common_words(lang="en", count=50, start=0):
     if problem:
         return problem
     count, start = max(1, min(count, 200)), max(0, start)
-    # Skip numbers and other tokens that aren't words.
-    words = [w for w in wordfreq.top_n_list(lang, 50000) if not any(c.isdigit() for c in w)]
-    chosen = words[start:start + count]
+    words = (w for w in wordfreq.iter_wordlist(lang) if not any(c.isdigit() for c in w))
+    chosen = []
+    rank = 0
+    for rank, word in enumerate(words, 1):
+        if rank > start:
+            chosen.append(word)
+            if len(chosen) == count:
+                break
     if not chosen:
-        return f"The '{lang}' list has only {len(words)} words."
+        return f"The '{lang}' list has only {rank} words."
     return f"Words {start + 1}-{start + len(chosen)} by frequency: " + ", ".join(chosen)

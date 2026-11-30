@@ -24,7 +24,7 @@ import sys
 
 import requests
 
-from ..paths import DEFAULT_DB
+from ..paths import DEFAULT_DB, prepare_default_db
 from . import auth, local, tools
 from .commands import run_command
 from .providers import (OPENROUTER_BASE_URL, PROVIDERS, ask_for_key, ask_for_provider,
@@ -254,6 +254,7 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
 
 def main():
     p, args = parse_args()
+    prepare_default_db(args.offline or DEFAULT_DB)
     # Keys saved in .env work like environment variables (real ones take priority).
     from_dotenv = auth.load_env(auth.ENV_FILE)
     menus = not args.no_menu and sys.stdin.isatty() and sys.stdout.isatty()
