@@ -20,11 +20,13 @@ it in .env) skips the key prompt.
 
 import argparse
 import os
+import sqlite3
 import sys
 
 import requests
 
-from ..paths import DEFAULT_DB, prepare_default_db
+from ..paths import DATA_DIR, DEFAULT_DB, prepare_default_db
+from .drafts import Draft
 from . import auth, local, tools
 from .commands import run_command
 from .providers import (OPENROUTER_BASE_URL, PROVIDERS, ask_for_key, ask_for_provider,
@@ -40,7 +42,7 @@ def parse_args():
     p.add_argument("--base-url", metavar="URL",
                    help="address of a local model server, for servers that aren't found "
                         "automatically (implies --provider local)")
-    p.add_argument("--legacy-guid-lang", default="en",
+    p.add_argument("--legacy-guid-lang",
                    help="language that keeps pre-multilingual note IDs for this deck (default: en)")
     p.add_argument("--offline", nargs="?", const=DEFAULT_DB, metavar="DB",
                    help="look words up in the offline dictionary instead of online Wiktionary "
@@ -50,6 +52,10 @@ def parse_args():
                    help="don't let the AI search the web or read web pages")
     p.add_argument("--no-menu", action="store_true",
                    help="skip the arrow-key menus and welcome screen")
+    drafts = p.add_mutually_exclusive_group()
+    drafts.add_argument("--resume", nargs="?", const="", metavar="ID",
+                        help="resume the latest local draft, or a specific draft ID")
+    drafts.add_argument("--no-draft", action="store_true", help="turn off draft saving for this chat")
     p.add_argument("--login", action="store_true",
                    help="log in to OpenRouter in the browser instead of pasting a key "
                         "(implies --provider openrouter)")
@@ -180,7 +186,8 @@ def connect(args, from_dotenv):
 def chat(api, client, run_turn, provider, model, tool_list, system):
     """Read messages until the user quits, running each through the AI and its tools."""
     messages = []
-    interrupted_changes = changed_by_user = False
+    interrupted_changes = False
+    changed_by_user = bool(tools.cards)
     tools.recent_saves.clear()
     while True:
         try:
@@ -250,6 +257,38 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
     if tools.unsaved:
         print(f"Note: the deck's last changes weren't saved ({len(tools.cards)} word(s) "
               "collected).")
+    if tools.draft and tools.draft.revision:
+        print(f"Resume the last checkpoint with: python run.py chat --resume {tools.draft.id}")
+
+
+def start_draft(args, interactive):
+    tools.cards.clear()
+    tools.last_lang, tools.unsaved = "en", False
+    tools.legacy_guid_lang = args.legacy_guid_lang or "en"
+    if args.no_draft:
+        return None
+    draft = Draft(DATA_DIR)
+    if args.resume is None and not interactive:
+        return draft
+    try:
+        latest = draft.latest(args.resume)
+        if not latest:
+            if args.resume is not None:
+                sys.exit("No matching saved deck draft.")
+            return draft
+        if args.resume is None:
+            answer = input("Resume last deck? [y/N] ").strip().lower()
+            if answer not in ("y", "yes"):
+                return draft
+        entries, tools.last_lang, guid_lang, tools.unsaved = draft.restore(latest[0])
+        tools.legacy_guid_lang = args.legacy_guid_lang or guid_lang
+        tools.cards.update(entries)
+        print(f"Resumed {len(entries)} word(s).")
+    except (EOFError, KeyboardInterrupt):
+        sys.exit(0)
+    except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as e:
+        sys.exit(f"Couldn't read the draft at {draft.path}: {e}. Use --no-draft to start fresh.")
+    return draft
 
 
 def main():
@@ -285,7 +324,6 @@ def main():
         args.login = args.login or sign_in == "browser"
     if args.base_url and args.provider != "local":
         p.error("--base-url only works with --provider local")
-    tools.legacy_guid_lang = args.legacy_guid_lang
     if args.offline:
         if not os.path.exists(args.offline):
             p.error(f"{args.offline} not found. Download a language first: "
@@ -313,7 +351,11 @@ def main():
               "Type /help for commands or 'quit' to exit.")
         if note:
             print(f"({note})")
-    chat(api, client, run_turn, provider, model, tool_list, system)
+    tools.draft = start_draft(args, sys.stdin.isatty() and sys.stdout.isatty())
+    try:
+        chat(api, client, run_turn, provider, model, tool_list, system)
+    finally:
+        tools.draft = None
 
 
 if __name__ == "__main__":

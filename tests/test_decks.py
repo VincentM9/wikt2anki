@@ -127,7 +127,7 @@ class ChatLoopTests(unittest.TestCase):
         env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
                 patch.dict(os.environ, env, clear=True), \
-                patch("sys.argv", ["chat.py", "--no-menu"]), \
+                patch("sys.argv", ["chat.py", "--no-menu", "--no-draft"]), \
                 patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=[*inputs, EOFError]), \
                 patch.object(app, "make_client", return_value=(anthropic, None, run_turn)), \
@@ -139,7 +139,7 @@ class ChatLoopTests(unittest.TestCase):
     @staticmethod
     def add_card_then(exc):
         def turn(messages):
-            tools.cards["chat", "fr"] = ("<ol><li>cat</li></ol>", "src")
+            tools.cards["chat", "fr"] = cards.CardEntry([("Noun", "cat", [])], "src")
             messages.append({"role": "assistant", "content": "partial"})
             raise exc
         return turn
@@ -200,7 +200,7 @@ class ChatLoopTests(unittest.TestCase):
 
     def test_completed_save_survives_dropped_turn(self):
         def add(messages):
-            tools.cards["chat", "fr"] = ("cat", "src")
+            tools.cards["chat", "fr"] = cards.CardEntry([("Noun", "cat", [])], "src")
             self.reply(messages)
 
         def save_then_fail(messages):
@@ -217,7 +217,7 @@ class ChatLoopTests(unittest.TestCase):
     def test_recovery_message_is_bounded_for_large_deck_and_long_words(self):
         def bulk_add(messages):
             for i in range(5000):
-                tools.cards[str(i) + "x" * 500, "en"] = ("definition", "src")
+                tools.cards[str(i) + "x" * 500, "en"] = cards.CardEntry([("Noun", "definition", [])], "src")
             raise KeyboardInterrupt()
 
         seen, _ = self.run_chat(["add", "continue"], [bulk_add, self.reply])
@@ -307,7 +307,7 @@ class ChatUsabilityTests(OfflineDB, unittest.TestCase):
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
                 patch.object(tools, "offline_db", None), patch.object(tools, "last_lang", "en"), \
                 patch.dict(os.environ, env, clear=True), \
-                patch("sys.argv", ["chat.py", "--no-menu"]), \
+                patch("sys.argv", ["chat.py", "--no-menu", "--no-draft"]), \
                 patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=[*inputs, EOFError]), \
                 patch.object(app, "make_client", return_value=(anthropic, None, run_turn)), \

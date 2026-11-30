@@ -47,13 +47,15 @@ def word_frequency(words, lang="en"):
     return "\n".join(lines) or "No words given."
 
 
-def common_words(lang="en", count=50, start=0):
+def common_words(lang="en", count=50, start=0, *, skip=None):
     """The language's most common words, from rank start+1, at most 200 at a time."""
     wordfreq, problem = _wordfreq(lang)
     if problem:
         return problem
     count, start = max(1, min(count, 200)), max(0, start)
     words = (w for w in wordfreq.iter_wordlist(lang) if not any(c.isdigit() for c in w))
+    if skip:
+        words = filter(lambda w: not skip(w), words)
     chosen = []
     rank = 0
     for rank, word in enumerate(words, 1):
@@ -63,4 +65,5 @@ def common_words(lang="en", count=50, start=0):
                 break
     if not chosen:
         return f"The '{lang}' list has only {rank} words."
-    return f"Words {start + 1}-{start + len(chosen)} by frequency: " + ", ".join(chosen)
+    label = " by frequency (excluding known words)" if skip else " by frequency"
+    return f"Words {start + 1}-{start + len(chosen)}{label}: " + ", ".join(chosen)

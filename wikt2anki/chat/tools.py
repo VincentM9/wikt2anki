@@ -6,9 +6,11 @@ providers reuse those descriptions (see providers.py). /commands call them too.
 """
 
 import os
+import sqlite3
 import sys
 import time
 from collections import deque
+from dataclasses import replace
 from itertools import islice
 from urllib.parse import quote
 
@@ -16,9 +18,11 @@ import requests
 from anthropic import beta_tool
 
 from .. import web
-from ..cards import format_back, write_apkg, write_tsv
+from ..paths import DATA_DIR
+from ..cards import CardEntry, write_apkg, write_tsv
 from ..dictionary import frequency, offline
 from ..dictionary.wiktionary import fetch_definitions
+from .known import normalized, vocabulary
 
 WEB_PARAGRAPH = """You can search the web with web_search and read a page with read_web_page, \
 for things the other tools can't answer (e.g. a word list from a textbook or a course, \
@@ -54,18 +58,29 @@ them in a text file, one per line, and add it with "/add filename.txt", which do
 use the AI. The user can also run /add, /remove, /list and /save themselves; a \
 [Deck status] note at the start of their message tells you about changes they made."""
 
-# Cards collected so far: (word, language) -> (back_html, source_url).
-cards = {}
+# Cards collected so far, in insertion order.
+cards: dict[tuple[str, str], CardEntry] = {}
 legacy_guid_lang = "en"
 unsaved = False  # cards changed since the last save
 recent_saves = deque(maxlen=3)  # completed exports not yet acknowledged by a successful turn
 last_lang = "en"  # language of the most recent lookup, the default for /add
 session = requests.Session()
 offline_db = None  # set by --offline: look words up locally instead
+draft = None
+
+
+def checkpoint(changed=()):
+    if draft is not None:
+        try:
+            draft.save(cards, changed, last_lang, legacy_guid_lang, unsaved)
+        except (OSError, sqlite3.Error) as e:
+            draft.needs_snapshot = True
+            print(f"Couldn't autosave this change: {e}. Your deck is still in memory.", file=sys.stderr)
 
 
 @beta_tool
-def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3) -> str:
+def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3,
+                 include_known: bool = False) -> str:
     """Look up words on English Wiktionary and add every word that is found to the deck.
 
     Returns each word's first definition, or why it was not added. Send at most 50 words
@@ -75,7 +90,13 @@ def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3) -> str:
         words: Words or phrases to look up, in their dictionary form.
         lang: Language code of the entries to use, e.g. en, fr, de, es, ja.
         max_defs: Maximum number of definitions to keep per word (1-10).
+        include_known: Include words marked known only if the learner explicitly asks for them.
     """
+    return collect_words(words, lang, max_defs, include_known)
+
+
+def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None):
+    """Look up a batch and checkpoint each successful entry with its optional subtitle."""
     global unsaved, last_lang
     max_defs = max(1, min(max_defs, 10))
     last_lang = lang
@@ -88,8 +109,19 @@ def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3) -> str:
         print(f"  ({offline.language_name(lang)} isn't in the offline dictionary, "
               "looking it up online)")
     words = [w.strip() for w in words if w.strip()]
+    if not include_known:
+        known = vocabulary(lang)
+        remaining = [w for w in words if normalized(w) not in known]
+        if len(remaining) < len(words):
+            lines.append(f"Skipped {len(words) - len(remaining)} known word(s).")
+        words = remaining
     for i, word in enumerate(words, 1):
         counter = f"[{i}/{len(words)}] " if len(words) > 1 else ""
+        existing = cards.get((word, lang))
+        if existing and existing.selected:
+            lines.append(f"{word}: already in deck. Kept selected meanings. "
+                         f"{brief(existing.included_definitions())}")
+            continue
         try:
             if use_offline:
                 defs = offline.fetch_definitions(word, lang, max_defs, db_path=offline_db)
@@ -101,8 +133,12 @@ def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3) -> str:
             continue
         if defs:
             source = f"https://en.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
-            cards[word, lang] = (format_back(defs), source)
+            entry = replace(existing, definitions=defs, source=source) if existing else CardEntry(defs, source)
+            if contexts and word in contexts:
+                entry = replace(entry, context=contexts[word])
+            cards[word, lang] = entry
             unsaved = True
+            checkpoint([(word, lang)])
             lines.append(f"{word}: added. {brief(defs)}")
             print(f"  {counter}{word}: {len(defs)} definition(s)")
         else:
@@ -135,16 +171,20 @@ def remove_words(words: list[str], lang: str = "") -> str:
     """
     global unsaved
     removed, missing, ambiguous = [], [], []
+    changed = []
     for word in dict.fromkeys(words):
         matches = [key for key in cards if key[0] == word and (not lang or key[1] == lang)]
         if len(matches) == 1:
             del cards[matches[0]]
+            changed.append(matches[0])
             removed.append(word)
         elif matches:
             ambiguous.append(word)
         else:
             missing.append(word)
     unsaved = unsaved or bool(removed)
+    if changed:
+        checkpoint(changed)
     result = f"Removed: {', '.join(removed) or 'nothing'}. Deck now has {len(cards)} word(s)."
     if missing:
         result += f" Not in the deck: {', '.join(missing)}."
@@ -175,20 +215,29 @@ def save_deck(deck_name: str = "Wiktionary Vocabulary", filename: str = "wiktion
     if not cards:
         return "Not saved: the deck is empty."
     filename = os.path.basename(filename)  # never write outside the current folder
-    rows = [(word, back, source, lang) for (word, lang), (back, source) in cards.items()]
-    if filename.endswith(".tsv"):
+    rows = [(word, entry.back_html(), entry.source, lang)
+            for (word, lang), entry in cards.items()]
+    count = len(rows)
+    tsv = filename.endswith(".tsv")
+    if tsv:
         write_tsv(rows, filename)
     elif filename.endswith(".apkg"):
-        write_apkg(rows, deck_name, filename, reverse, legacy_guid_lang)
+        clozes = {key: entry.clozes for key, entry in cards.items() if entry.clozes}
+        sounds = {key: entry.pronunciation for key, entry in cards.items() if entry.pronunciation}
+        write_apkg(rows, deck_name, filename, reverse, legacy_guid_lang, clozes=clozes,
+                   pronunciations=sounds, media_dir=os.path.join(DATA_DIR, "pronunciation"))
+        count = count * (2 if reverse else 1) + sum(map(len, clozes.values()))
     else:
         return "Not saved: the file name must end in .apkg or .tsv."
-    unsaved = False
+    unsaved = tsv and any(entry.clozes or entry.pronunciation for entry in cards.values())
+    checkpoint()
     path = os.path.abspath(filename)
     recent_saves.append(path)
-    print(f"  saved {len(rows)} card(s) to {path}")
-    if filename.endswith(".tsv"):
-        return f"Saved {len(rows)} card(s) to {path}."
-    return f"Saved {len(rows)} card(s) to {path} (deck '{deck_name}')."
+    print(f"  saved {count} card(s) to {path}")
+    if tsv:
+        extra = " Save an .apkg for the cloze or pronunciation data." if unsaved else ""
+        return f"Saved {count} card(s) to {path}.{extra}"
+    return f"Saved {count} card(s) to {path} (deck '{deck_name}')."
 
 
 def recovery_note():
@@ -228,7 +277,9 @@ def common_words(lang: str = "en", count: int = 50, start: int = 0) -> str:
         count: How many words to return (1-200).
         start: How many of the most common words to skip, e.g. 100 for words 101-150.
     """
-    return frequency.common_words(lang, count, start)
+    known = vocabulary(lang)
+    return frequency.common_words(lang, count, start,
+                                  skip=(lambda word: normalized(word) in known) if known else None)
 
 
 PAGE_CHARS = 8000  # local models often have small context windows

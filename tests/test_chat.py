@@ -172,7 +172,7 @@ class StartupTests(unittest.TestCase):
         patches = [
             patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False),
             patch.dict(os.environ, environ or {}, clear=True),
-            patch("sys.argv", ["chat.py", *argv]),
+            patch("sys.argv", ["chat.py", "--no-draft", *argv]),
             patch.object(app.auth, "ENV_FILE", self.env_file),
             patch("builtins.input", side_effect=[*inputs, EOFError]),
             patch("getpass.getpass", side_effect=[*keys, EOFError]),
@@ -457,7 +457,7 @@ class DeckToolTests(unittest.TestCase):
     def test_save_deck_rules(self):
         with patch("builtins.print"):
             self.assertIn("the deck is empty", tools.save_deck.call({"filename": "a.apkg"}))
-            tools.cards["hola", "es"] = ("<ol><li>hello</li></ol>", "src")
+            tools.cards["hola", "es"] = tools.CardEntry([("Interjection", "hello", [])], "src")
             self.assertIn("must end in .apkg or .tsv", tools.save_deck.call({"filename": "a.txt"}))
             # Paths are reduced to a file name, so nothing is written outside this folder.
             result = tools.save_deck.call({"filename": "../../escape.tsv"})
@@ -466,8 +466,8 @@ class DeckToolTests(unittest.TestCase):
         self.assertFalse(tools.unsaved)
 
     def test_remove_words_messages(self):
-        tools.cards.update({("chat", "fr"): ("cat", ""), ("chat", "en"): ("talk", ""),
-                           ("hola", "es"): ("hi", "")})
+        for word, lang, gloss in [("chat", "fr", "cat"), ("chat", "en", "talk"), ("hola", "es", "hi")]:
+            tools.cards[word, lang] = tools.CardEntry([("Noun", gloss, [])], "")
         result = tools.remove_words.call({"words": ["chat", "hola", "nope"]})
         self.assertIn("Removed: hola", result)
         self.assertIn("Not in the deck: nope", result)

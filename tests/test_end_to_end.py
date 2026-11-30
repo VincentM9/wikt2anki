@@ -178,6 +178,20 @@ class EndToEndTests(unittest.TestCase):
         self.check_conversation_and_deck(output)
         self.assertEqual(FakeModelServer.requests[0]["model"], "fake-model")
 
+    def test_resume_in_another_process_without_a_prompt(self):
+        command = [sys.executable, *CHAT, "--no-menu", "--base-url", self.base_url,
+                   "--model", "fake-model", "--offline"]
+        def chat(args, words):
+            return subprocess.run([*command, *args], input=words, text=True, encoding="utf-8",
+                                  capture_output=True, cwd=self.root, env=self.env, timeout=60, check=True)
+        first = chat([], "/add fr: chat\nquit\n")
+        self.assertIn("--resume ", first.stdout)
+        second = chat(["--resume"], "/preview fr: chat\n/save resumed.tsv\nquit\n")
+        self.assertIn("Resumed 1 word(s).", second.stdout)
+        self.assertNotIn("Resume last deck?", second.stdout)
+        self.assertIn("1. (Noun) cat", second.stdout)
+        self.assertIn("<li>cat</li>", (self.root / "resumed.tsv").read_text(encoding="utf-8"))
+
     def terminal(self, argv, env=None):
         """Start the chat in a pseudo-terminal, so its arrow-key menus are used. Returns
         (expect, press, process, screen): expect(text) waits for text and returns what was

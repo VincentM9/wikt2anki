@@ -267,6 +267,8 @@ The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the
 
 ### Commands
 
+Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` for a temporary session. Use `/save` to export an Anki package or TSV.
+
 You can also change the deck yourself with commands. They don't use the AI, so they're instant, free, and keep working if your key stops working. Type `/help` to see them:
 
 | Command | What it does |
@@ -275,7 +277,13 @@ You can also change the deck yourself with commands. They don't use the AI, so t
 | `/add words.txt` | Add every word in a text file, one per line, like `deck -f`. This is the way to add hundreds of words: asking the AI for that many in one message works badly. |
 | `/remove gracias` | Remove words (`/remove es: hola` if the word is in the deck in more than one language). |
 | `/list` | Show the words in the deck. |
-| `/save words.apkg` | Save the deck as an Anki package, or as `.tsv`. |
+| `/preview es: banco` | Show the front, numbered meanings, examples and source. Use `/preview` alone for the last word added, or `/preview --reverse es: banco` to check the reverse question. |
+| `/keep es: banco 2` | Choose which meanings to export. Use `2,3` to keep several or `all` to restore them. The numbers stay the same after editing. |
+| `/mine es: episode.srt` | Choose words from Spanish or English subtitles (`es:` or `en:`). The exported card includes the original sentence, filename and timestamp. Enter cancels before lookup. |
+| `/known es: casa, perro` | Remember known words across decks. List them with `/known es:` or remove one with `/unlearn es: casa`. Suggestions and subtitle mining skip known words. Explicit `/add` still works. |
+| `/cloze fr: pomme` | Choose an example or subtitle sentence, enter the exact text to hide, and choose an occurrence if it repeats. Saving as `.apkg` adds a separate fill-in-the-blank note. |
+| `/pronounce es: casa` | Add Spanish IPA and an available recording. Choose a regional variant when offered. The first lookup uses Kaikki and Wikimedia Commons, then caches the result for offline reuse. The `.apkg` includes the recording and credits. |
+| `/save words.apkg` | Save the deck as an Anki package, or as `.tsv`. Use `/save --reverse words.apkg` to include definition → word cards. |
 | `/languages`, `/download es`, `/update` | Manage the languages for offline lookups (see [Offline mode](#offline-mode)). |
 | `/update app` | Update wikt2anki from GitHub. |
 
@@ -406,7 +414,7 @@ wikt2anki/
 ## Limitations
 
 - **Definitions come only from English Wiktionary.** The script uses Wiktionary's REST definition API, which exists only on en.wiktionary.org. Other wikis respond with HTTP 501, so `--wiki fr` and similar values make every word fail.
-- **Reverse cards can give away the answer.** Usage examples usually contain the word itself. If you use `--reverse`, consider adding `--no-examples` as well.
+- **Reverse cards** show the selected definitions on the question side and reveal the word and its examples on the answer side. A dictionary gloss can itself mention the word. Use `/preview --reverse` to check it.
 - **Rate limits.** The script waits `--delay` seconds between requests. If Wiktionary still responds with "too many requests" (HTTP 429), the script waits for the time the server asks for, up to 60 seconds, and retries once. If you see repeated errors, increase `--delay`.
 - **Only the first definitions are used.** The script takes the first `--max-defs` definitions in page order, which can include entries such as "plural of …". To get more definitions, raise `-n`.
 
