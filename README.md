@@ -113,9 +113,12 @@ In a terminal, you choose everything with arrow-key menus. Use ↑/↓ and Enter
 
 1. **Mode:** look words up online on Wiktionary, or offline in your `data/wiktionary.db` (see [offline mode](#offline-mode)). Offline is greyed out until the database exists.
 2. **Provider:** Claude, OpenAI, Gemini, OpenRouter or **Local models**. The menu shows which providers already have a key set in the environment.
-3. **Model:** for OpenRouter and local models. Local models are grouped by the server they're on (see [Local models](#local-models-no-api-key)).
+3. **Sign in** with a saved key, paste one at the hidden prompt, or use browser login for OpenRouter.
+4. **Choose a model** from the provider’s catalog for that key. OpenRouter marks free and paid options. Local models are grouped by server.
 
-Then paste your API key if one is needed. It stays hidden while you paste it. The chat opens with the Anki logo and a summary of your choices.
+For Gemini, selecting a model sends one short test request with tools enabled. It uses project quota and may incur a charge on a paid project. If Google denies access or reports zero quota for that model, the menu removes it and lets you pick again. A temporary rate limit leaves the model available to retry. Google applies quotas per project and model. [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits)
+
+The welcome screen shows the provider and model you selected. With menus off, chat uses the default in the table unless you pass `--model`. An explicit model ID skips the model menu and the Gemini test request.
 
 Options given on the command line skip their menu: `--offline` skips the mode menu, `--provider` the provider menu and `--model` the model menu. `--no-menu` turns the menus off and uses plain prompts, which also happens automatically when the input isn't a terminal (for example when it's piped). Without a provider menu, the script works out the provider from how the key starts:
 
@@ -158,13 +161,13 @@ python run.py chat --provider openai --model gpt-5-mini
 Without the menus:
 
 ```sh
-python run.py chat --login                                                   # browser login
-python run.py chat --provider openrouter                                     # openrouter/free
-python run.py chat --provider openrouter --model google/gemma-4-31b-it:free  # a specific free model
+python run.py chat --no-menu --login                      # browser login
+python run.py chat --no-menu --provider openrouter        # openrouter/free
+python run.py chat --no-menu --provider openrouter --model google/gemma-4-31b-it:free
 ```
 
-- **Model menu:** lists the free models that can use tools, which chat mode needs. The list is read from OpenRouter each time, so it's always current.
-- **`openrouter/free`** (the default) sends each request to one of the free models. It always works, but the model can change from one reply to the next. Picking one specific model gives more consistent results.
+- **Model menu:** shows tool-capable models from your account’s filtered catalog. Free-tier keys see free models. Paid keys with spending capacity can also choose paid models.
+- **`openrouter/free`** (the default) sends each request to one of the free models. The model can change from one reply to the next. Picking one specific model gives more consistent results.
 - **Limits:** free models have a per-minute and a daily request limit, and the limits are higher if you've ever bought credits. The welcome screen shows how many free requests you have left today. Popular free models are also often busy, so if you get rate-limited, wait a little or pick another model.
 - **Privacy:** some free models are only available if you allow providers to log or train on your prompts. If you get an error about your data policy, check [openrouter.ai/settings/privacy](https://openrouter.ai/settings/privacy).
 
@@ -265,9 +268,15 @@ Other things you can ask for:
 
 The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the script from. Each message sent to the AI costs a small amount of API usage (or one of your free daily requests on OpenRouter). To leave, type `quit`. If you quit with unsaved changes, the script tells you.
 
+### Sharing a chat log
+
+Each new chat writes a timestamped `.jsonl` file in `data/chat-logs/` (or `chat-logs/` inside `WIKT2ANKI_DATA`). Type `/log` to see the exact path. To report an issue, attach that file and describe what you expected to happen. You can read it in a text editor first.
+
+Logging starts after sign-in and draft selection. The file includes the provider and model, your messages, AI replies, tool calls and results, command output, and errors. Each event is written as it happens, so you can share a partial log if chat stalls. Messages and tool results can contain personal text or filenames. The app masks configured provider keys. Use `python run.py chat --no-log` to turn logging off for a session.
+
 ### Commands
 
-Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` for a temporary session. Use `/save` to export an Anki package or TSV.
+Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` to skip deck checkpoints. Use `/save` to export an Anki package or TSV.
 
 You can also change the deck yourself with commands. They don't use the AI, so they're instant, free, and keep working if your key stops working. Type `/help` to see them:
 

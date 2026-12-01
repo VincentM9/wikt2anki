@@ -27,10 +27,11 @@ import requests
 
 from ..paths import DATA_DIR, DEFAULT_DB, prepare_default_db
 from .drafts import Draft
-from . import auth, local, tools
+from . import auth, local, tools, transcript
 from .commands import run_command
-from .providers import (OPENROUTER_BASE_URL, PROVIDERS, ask_for_key, ask_for_provider,
-                        check_key, guess_provider, make_client, openrouter_free_models,
+from .models import check_gemini_model, cloud_model_choices
+from .providers import (PROVIDERS, ask_for_key, ask_for_provider,
+                        check_key, guess_provider, make_client,
                         openrouter_free_requests)
 
 
@@ -52,6 +53,7 @@ def parse_args():
                    help="don't let the AI search the web or read web pages")
     p.add_argument("--no-menu", action="store_true",
                    help="skip the arrow-key menus and welcome screen")
+    p.add_argument("--no-log", action="store_true", help="skip the local chat transcript")
     drafts = p.add_mutually_exclusive_group()
     drafts.add_argument("--resume", nargs="?", const="", metavar="ID",
                         help="resume the latest local draft, or a specific draft ID")
@@ -66,18 +68,9 @@ def parse_args():
         if args.provider not in (None, "openrouter"):
             p.error("--login only works with --provider openrouter")
         args.provider = "openrouter"
+    if args.base_url and args.provider != "local":
+        p.error("--base-url only works with --provider local")
     return p, args
-
-
-def openrouter_models():
-    """The OpenRouter model menu: openrouter/free, then each free model that can use tools."""
-    try:
-        reply = requests.get(f"{OPENROUTER_BASE_URL}/models", timeout=20)
-        free = openrouter_free_models(reply.json()["data"])
-    except (requests.RequestException, ValueError, KeyError, TypeError):
-        return []  # no menu: use the default, openrouter/free
-    default = PROVIDERS["openrouter"][1]
-    return [(f"{default}  any free model, chosen per request", default), *free]
 
 
 def local_model_groups(tui, base_url=None):
@@ -197,11 +190,14 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
             break
         if not text:
             continue
+        transcript.record("user", text=text, deck_words=len(tools.cards))
         if text.lower() in ("quit", "exit"):
             break
         if text.startswith("/"):
             # The AI doesn't see these, so tell it about deck changes with the next message.
-            changed_by_user = run_command(text) or changed_by_user
+            with transcript.command_output():
+                changed_by_user = run_command(text) or changed_by_user
+            transcript.record("command_done", deck_words=len(tools.cards))
             continue
 
         turn_start = len(messages)
@@ -216,29 +212,36 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
         try:
             run_turn(client, model, messages, tool_list, system)
         except KeyboardInterrupt:
+            transcript.record("interrupted", deck_words=len(tools.cards))
             print("\n(interrupted)")
         # anthropic and openai name their exceptions the same way.
-        except api.AuthenticationError:
+        except api.AuthenticationError as e:
+            transcript.error(e)
             print("Your API key was rejected. Use /save filename.apkg or /save filename.tsv "
                   "to save locally without an API call, then quit.")
-        except api.RateLimitError:
+        except api.RateLimitError as e:
+            transcript.error(e)
             print("\nRate-limited by the API. Wait a moment and try again.")
             if provider == "openrouter":
                 print("Free OpenRouter models have per-minute and daily limits, and busy ones "
                       "are often rate-limited. Try again later or pick another model.")
         except api.NotFoundError as e:
+            transcript.error(e)
             print(f"\nModel or endpoint not found ({e.message}). Try a different --model.")
             if provider == "openrouter":
                 print("If it mentions your data policy, free models may need to be allowed "
                       "at https://openrouter.ai/settings/privacy")
         except api.APIStatusError as e:
+            transcript.error(e)
             print(f"\nAPI error ({e.status_code}): {e.message}")
-        except api.APIConnectionError:
+        except api.APIConnectionError as e:
+            transcript.error(e)
             if provider == "local":
                 print(f"\n{local.server_down(str(client.base_url))}")
             else:
                 print("\nCouldn't reach the API. Check your internet connection.")
         except Exception as e:  # keep the session (and the unsaved deck) alive on any other error
+            transcript.error(e)
             print(f"\nUnexpected error: {type(e).__name__}: {e}")
             if tools.cards:
                 print(f"Your {len(tools.cards)} collected word(s) are kept. Ask to save the "
@@ -297,16 +300,45 @@ def main():
     # Keys saved in .env work like environment variables (real ones take priority).
     from_dotenv = auth.load_env(auth.ENV_FILE)
     menus = not args.no_menu and sys.stdin.isatty() and sys.stdout.isatty()
+    connection = None
     if menus:
         from . import tui  # needs questionary and rich, so only load it when it's used
 
-        def list_models(provider):
-            """Choices for the model menu ([] skips it), or a message if there are none."""
+        connected_for = None
+        catalog = None
+        excluded = set()
+
+        def list_models(provider, sign_in):
+            nonlocal connection, connected_for, catalog
             if provider == "local":
                 return local_model_groups(tui, args.base_url)
-            if provider == "openrouter":  # the list is public, so no key is needed yet
-                return openrouter_models()
-            return []
+            if connected_for != (provider, sign_in):
+                options = argparse.Namespace(**vars(args))
+                options.provider = provider
+                options.login = args.login or sign_in == "browser"
+                connection = connect(options, from_dotenv)
+                connected_for = (provider, sign_in)
+                excluded.clear()
+                catalog = None
+            if catalog is None:
+                api, client, _, _ = connection
+                choices = cloud_model_choices(api, client, provider)
+                if isinstance(choices, str):
+                    return choices
+                catalog = choices
+            if provider == "gemini":
+                print("Selecting a Gemini model sends one short test request. "
+                      "It uses project quota and may incur a charge.")
+            return [choice for choice in catalog if choice[1] not in excluded] or (
+                f"No more compatible {provider} models are available for this key.")
+
+        def check_model(provider, model):
+            if provider == "gemini":
+                api, client, _, _ = connection
+                problem, denied = check_gemini_model(api, client, model)
+                if denied:
+                    excluded.add(model)
+                return problem
 
         def sign_in_choices(provider):
             """How to get an OpenRouter key, if there isn't one yet ([] skips the menu)."""
@@ -317,20 +349,20 @@ def main():
 
         args.offline, args.provider, model, sign_in = tui.setup(
             DEFAULT_DB, PROVIDERS, list_models, sign_in_choices,
-            args.offline, args.provider, args.model)
+            args.offline, args.provider, args.model, check_model)
+        if connected_for != (args.provider, sign_in):
+            connection = None
         if isinstance(model, tuple):  # a local model: (server URL, model ID)
             args.base_url, model = model
         args.model = args.model or model
         args.login = args.login or sign_in == "browser"
-    if args.base_url and args.provider != "local":
-        p.error("--base-url only works with --provider local")
     if args.offline:
         if not os.path.exists(args.offline):
             p.error(f"{args.offline} not found. Download a language first: "
                     "python run.py dictionary download es")
         tools.offline_db = args.offline
 
-    api, client, run_turn, provider = connect(args, from_dotenv)
+    api, client, run_turn, provider = connection or connect(args, from_dotenv)
     model = args.model or PROVIDERS[provider][1]
     label, note = provider, None
     if provider == "local":
@@ -353,7 +385,19 @@ def main():
             print(f"({note})")
     tools.draft = start_draft(args, sys.stdin.isatty() and sys.stdout.isatty())
     try:
-        chat(api, client, run_turn, provider, model, tool_list, system)
+        keys = [os.environ.get(env) for env, _ in PROVIDERS.values() if env]
+        keys.append(getattr(client, "api_key", None))
+        with transcript.session(DATA_DIR, not args.no_log, keys):
+            transcript.record("session_start", provider=provider, model=model,
+                              offline=bool(tools.offline_db), web=not args.no_web,
+                              deck_words=len(tools.cards))
+            try:
+                chat(api, client, run_turn, provider, model, tool_list, system)
+            except Exception as e:
+                transcript.error(e)
+                raise
+            finally:
+                transcript.record("session_end", deck_words=len(tools.cards), unsaved=tools.unsaved)
     finally:
         tools.draft = None
 

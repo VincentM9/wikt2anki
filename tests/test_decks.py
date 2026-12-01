@@ -245,9 +245,13 @@ class OpenRouterTests(unittest.TestCase):
             {"id": "bad-price", "pricing": {"prompt": "n/a"}, "supported_parameters": ["tools"]},
             {"id": "missing-fields"},
             {"id": "openrouter/free", "pricing": {"prompt": "0", "completion": "0"},
-             "supported_parameters": ["tools"]},  # offered separately as the default
+             "supported_parameters": ["tools"]},
         ]
-        self.assertEqual(providers.openrouter_free_models(models), ["a:free"])
+        from wikt2anki.chat.models import openrouter_models
+        client = Mock()
+        client.get.side_effect = [{"data": {"is_free_tier": True}}, {"data": models}]
+        self.assertEqual([value for _, value in openrouter_models(client)],
+                         ["a:free", "openrouter/free"])
 
     def test_free_requests_left(self):
         client = Mock()

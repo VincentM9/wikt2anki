@@ -129,10 +129,10 @@ def choose_model(models, default=None, back=False):
 
 
 def setup(db_path, providers, list_models, sign_in_choices, offline=None, provider=None,
-          model=None):
+          model=None, check_model=None):
     """Ask for whatever wasn't given on the command line, with ← going back a menu.
 
-    `list_models(provider)` returns the choices for the model menu (an empty list skips
+    `list_models(provider, sign_in)` returns the choices for the model menu (an empty list skips
     it, so the provider's default model is used), or an error message as a string.
     `sign_in_choices(provider)` returns (label, value) pairs for how to sign in, or [].
     Returns (offline DB path or None, provider, model or None for the provider's default,
@@ -140,7 +140,7 @@ def setup(db_path, providers, list_models, sign_in_choices, offline=None, provid
     """
     answers = {"mode": None if offline is None else "offline", "provider": provider,
                "model": model, "sign_in": None}
-    steps = [name for name in ("mode", "provider", "model", "sign_in") if answers[name] is None]
+    steps = [name for name in ("mode", "provider", "sign_in", "model") if answers[name] is None]
     shown = []  # steps whose menu was shown, so ← knows where to go
     i = 0
     while i < len(steps):
@@ -159,7 +159,7 @@ def setup(db_path, providers, list_models, sign_in_choices, offline=None, provid
                                          for label, value in choices],
                              answers["sign_in"], back)
         else:
-            models = list_models(answers["provider"])
+            models = list_models(answers["provider"], answers["sign_in"])
             if isinstance(models, str):
                 console.print(Text(models, style="red"))
                 if not shown:  # --provider was given, so there's no menu to go back to
@@ -171,6 +171,11 @@ def setup(db_path, providers, list_models, sign_in_choices, offline=None, provid
                 continue
             else:
                 answer = choose_model(models, answers["model"], back)
+                if answer != BACK and check_model:
+                    problem = check_model(answers["provider"], answer)
+                    if problem:
+                        console.print(Text(problem, style="red"))
+                        continue
         if answer == BACK:
             i = shown.pop()
             continue

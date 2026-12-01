@@ -170,13 +170,36 @@ class EndToEndTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, *CHAT, "--no-menu", "--base-url", self.base_url, "--model",
              "fake-model", "--offline"],
-            input="add the French word chat\n/save deck.apkg\nquit\n", text=True,
+            input="add the French word chat\n/save deck.apkg\n/log\nquit\n", text=True,
             encoding="utf-8", capture_output=True, cwd=self.root, env=self.env, timeout=120)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("Using local (fake-model)", output)
         self.check_conversation_and_deck(output)
         self.assertEqual(FakeModelServer.requests[0]["model"], "fake-model")
+
+        log, = (self.root / "chat-logs").glob("*.jsonl")
+        self.assertIn(str(log), output)
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[0]["model"], "fake-model")
+        replies = [r for r in rows if r["event"] == "model_reply"]
+        self.assertEqual([r["stop_reason"] for r in replies], ["tool_calls", "stop"])
+        self.assertEqual(replies[-1]["input_tokens"], 1)
+        self.assertEqual([r["text"] for r in rows if r["event"] == "user"],
+                         ["add the French word chat", "/save deck.apkg", "/log", "quit"])
+        self.assertIn("lookup_words", [r["name"] for r in rows if r["event"] == "tool_call"])
+        self.assertIn("cat", next(r["content"] for r in rows if r["event"] == "tool_result"))
+        self.assertEqual(next(r["text"] for r in rows if r["event"] == "assistant"),
+                         "Added chat to your deck.")
+        self.assertTrue(any("saved 1 card" in r["text"] for r in rows if r["event"] == "command_output"))
+        self.assertEqual(rows[-1]["deck_words"], 1)
+
+    def test_logging_disabled(self):
+        result = subprocess.run([sys.executable, *CHAT, "--base-url", self.base_url, "--model",
+                                 "fake-model", "--no-log"], input="/log\nquit\n", text=True,
+                                capture_output=True, cwd=self.root, env=self.env, timeout=60, check=True)
+        self.assertIn("Chat logging is off", result.stdout)
+        self.assertFalse((self.root / "chat-logs").exists())
 
     def test_resume_in_another_process_without_a_prompt(self):
         command = [sys.executable, *CHAT, "--no-menu", "--base-url", self.base_url,

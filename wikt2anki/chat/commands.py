@@ -9,7 +9,7 @@ from pathlib import Path
 import requests
 
 from ..paths import DEFAULT_DB
-from . import tools
+from . import tools, transcript
 from .known import vocabulary
 
 HELP = """Commands (these don't use the AI, so they're instant and free):
@@ -29,6 +29,7 @@ HELP = """Commands (these don't use the AI, so they're instant and free):
   /download LANG  download a language for offline lookups:  /download es  /download Galician
   /update [LANG]  update all downloaded languages, or only some:  /update es fr
   /update app     update wikt2anki itself from GitHub
+  /log            show the path to this chat transcript
   /help           show this help
   quit            exit
 Separate words with commas (or spaces, if there are no phrases). Start with a language
@@ -163,6 +164,8 @@ def run_command(text):
     name, _, arg = text.partition(" ")
     if name == "/help":
         print(HELP.format(lang=tools.last_lang))
+    elif name == "/log":
+        print(transcript.location())
     elif name == "/list":
         print(tools.list_words.call({}))
     elif name == "/preview":
