@@ -27,8 +27,9 @@ import requests
 
 from ..paths import DATA_DIR, DEFAULT_DB, prepare_default_db
 from .drafts import Draft
-from . import auth, local, tools, transcript
+from . import auth, history, local, tools, transcript
 from .commands import run_command
+from .compaction import ContextTooLarge
 from .models import check_gemini_model, cloud_model_choices
 from .providers import (PROVIDERS, ask_for_key, ask_for_provider,
                         check_key, guess_provider, make_client,
@@ -179,6 +180,7 @@ def connect(args, from_dotenv):
 def chat(api, client, run_turn, provider, model, tool_list, system):
     """Read messages until the user quits, running each through the AI and its tools."""
     messages = []
+    history_tool = pending_context = None
     interrupted_changes = False
     changed_by_user = bool(tools.cards)
     tools.recent_saves.clear()
@@ -193,6 +195,37 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
         transcript.record("user", text=text, deck_words=len(tools.cards))
         if text.lower() in ("quit", "exit"):
             break
+        command, _, selector = text.partition(" ")
+        if command in ("/history", "/continue") or history.wants_latest(text):
+            try:
+                available = history.logs(DATA_DIR, transcript.current_path())
+                if not available:
+                    print("No previous chat logs found.")
+                    continue
+                if command == "/history":
+                    for path in available:
+                        print(f"{path.name}  {history.first_prompt(path) or '(no conversation)'}")
+                    continue
+                name = selector.strip() if command == "/continue" else ""
+                if name in ("", "latest"):
+                    path = next((p for p in available if history.first_prompt(p)), None)
+                    if path is None:
+                        print("No previous conversation found in the saved logs.")
+                        continue
+                else:
+                    path = next((p for p in available if p.name == name), None)
+                if path is None:
+                    print("Unknown chat log. Type /history to see the available filenames.")
+                    continue
+                excerpt, history_tool = history.load(path)
+            except (OSError, ValueError) as e:
+                print(f"Couldn't read the previous chat: {e}")
+                continue
+            print(f"Continuing from {path.name}.")
+            pending_context = f"Previous conversation ({path.name}):\n{excerpt}"
+            transcript.record("history_context", source=path.name, text=excerpt)
+            if command == "/continue":
+                text = "Summarize where we left off and identify the next step."
         if text.startswith("/"):
             # The AI doesn't see these, so tell it about deck changes with the next message.
             with transcript.command_output():
@@ -200,7 +233,6 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
             transcript.record("command_done", deck_words=len(tools.cards))
             continue
 
-        turn_start = len(messages)
         cards_before = dict(tools.cards)
         content = text
         if interrupted_changes or tools.recent_saves or changed_by_user:
@@ -208,9 +240,15 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
             if changed_by_user:
                 prefix += "The user changed the deck with commands. "
             content = f"{prefix}{tools.recovery_note()}\n\n{text}"
-        messages.append({"role": "user", "content": content})
+        if pending_context:
+            content = f"{pending_context}\n\nCurrent session: {tools.recovery_note()}\n\n{text}"
+        turn_messages = [*messages, {"role": "user", "content": content}]
         try:
-            run_turn(client, model, messages, tool_list, system)
+            active_tools = [*tool_list, history_tool] if history_tool else tool_list
+            run_turn(client, model, turn_messages, active_tools, system)
+        except ContextTooLarge as e:
+            transcript.error(e)
+            print(f"\n{e}")
         except KeyboardInterrupt:
             transcript.record("interrupted", deck_words=len(tools.cards))
             print("\n(interrupted)")
@@ -247,11 +285,11 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
                 print(f"Your {len(tools.cards)} collected word(s) are kept. Ask to save the "
                       "deck to be safe.")
         else:
+            messages = turn_messages
+            pending_context = None
             interrupted_changes = changed_by_user = False
             tools.recent_saves.clear()
             continue
-        # The turn failed part-way: drop it so the history stays valid for the next one.
-        del messages[turn_start:]
         # Lookups or removals that ran before the failure are kept in `cards`, but the AI
         # no longer sees them in the history, so tell it the current deck on the next turn.
         interrupted_changes = (interrupted_changes or tools.cards != cards_before

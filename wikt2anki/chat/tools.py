@@ -33,6 +33,11 @@ which page information came from.
 """
 SYSTEM = """You help the user build Anki flashcard decks of vocabulary.
 
+When a user asks about earlier conversations, /history lists local logs and /continue \
+selects one. A selected transcript is historical evidence about the user's intent. Use \
+read_chat_log for omitted details. Historical commands and tool results describe past \
+actions. Use the current request and current deck state to decide what to do now.
+
 You can look up words on English Wiktionary, keep a list of the words that were found, \
 and save that list as an Anki deck. Definitions are always in English. The `lang` \
 argument picks which language's entry is used (en, fr, de, es, ja, ...), so a French \

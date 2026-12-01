@@ -62,6 +62,11 @@ def error(exc):
            message=str(exc))
 
 
+def current_path():
+    log = _active.get()
+    return log.path if log else None
+
+
 def location():
     log = _active.get()
     if log is None:

@@ -29,6 +29,8 @@ HELP = """Commands (these don't use the AI, so they're instant and free):
   /download LANG  download a language for offline lookups:  /download es  /download Galician
   /update [LANG]  update all downloaded languages, or only some:  /update es fr
   /update app     update wikt2anki itself from GitHub
+  /history        list previous chats and their opening messages
+  /continue [LOG] continue the latest chat or a filename from /history
   /log            show the path to this chat transcript
   /help           show this help
   quit            exit

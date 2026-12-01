@@ -7,10 +7,12 @@ servers) uses the OpenAI Chat Completions format.
 import getpass
 import json
 import sys
+from contextlib import closing
 
 import anthropic
 
 from . import local, tools, transcript
+from .compaction import ContextBudget, is_context_error
 
 # provider: (API key variable, default model)
 PROVIDERS = {
@@ -35,15 +37,30 @@ def run_turn_claude(client, model, messages, tool_list=None, system=None):
     if model == PROVIDERS["claude"][1]:
         options = {"output_config": {"effort": "medium"},
                    "betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-    runner = client.beta.messages.tool_runner(
-        model=model,
-        max_tokens=16000 if options else 4096,
-        system=system or tools.SYSTEM,
-        tools=tool_list or tools.TOOLS,
-        messages=messages,
-        **options,
-    )
+    tool_list, system = tool_list or tools.TOOLS, system or tools.SYSTEM
+    budget = ContextBudget(client, system, tool_list)
+    budget.compact(messages)
+    while True:
+        runner = client.beta.messages.tool_runner(
+            model=model, max_tokens=16000 if options else 4096, system=system,
+            tools=tool_list, messages=messages, **options)
+        with closing(runner):
+            try:
+                if _claude_batch(runner, messages, budget):
+                    return
+            except anthropic.APIStatusError as exc:
+                if not is_context_error(exc):
+                    raise
+                budget.recover(messages)
+
+
+def _claude_batch(runner, messages, budget):
+    """Use the SDK runner until the reply finishes or it needs a shorter history."""
     for message in runner:
+        if message.stop_reason == "model_context_window_exceeded":
+            budget.recover(messages)
+            return False
+        budget.retries = 0
         # The runner keeps its own copy of the history, so mirror it for the next turn.
         messages.append({"role": "assistant", "content": message.content})
         usage = getattr(message, "usage", None)
@@ -66,6 +83,9 @@ def run_turn_claude(client, model, messages, tool_list=None, system=None):
                     transcript.record("tool_result", id=result["tool_use_id"],
                                       content=result.get("content"), error=result.get("is_error", False),
                                       deck_words=len(tools.cards))
+            if budget.compact(messages):
+                return False  # Restart from completed results; the old runner owns its own history.
+    return True
 
 
 def run_turn_openai(client, model, messages, tool_list=None, system=None):
@@ -76,13 +96,22 @@ def run_turn_openai(client, model, messages, tool_list=None, system=None):
                 "function": {"name": t.name, "description": t.description,
                              "parameters": t.input_schema}}
                for t in tool_list]
+    import openai
+    system = system or tools.SYSTEM
+    budget = ContextBudget(client, system, tool_list)
     by_name = {t.name: t for t in tool_list}
     while True:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=[{"role": "system", "content": system or tools.SYSTEM}, *messages],
-            tools=schemas,
-        )
+        budget.compact(messages)
+        try:
+            resp = client.chat.completions.create(
+                model=model, messages=[{"role": "system", "content": system}, *messages],
+                tools=schemas)
+        except openai.APIStatusError as exc:
+            if not is_context_error(exc):
+                raise
+            budget.recover(messages)
+            continue
+        budget.retries = 0
         msg = resp.choices[0].message
         # Keep the whole message: Gemini attaches thought signatures it needs back next time.
         messages.append(msg.model_dump(exclude_none=True))

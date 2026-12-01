@@ -1,0 +1,178 @@
+"""Bound the model-facing history while keeping complete tool exchanges together."""
+
+import json
+import re
+
+from . import tools, transcript
+
+# Byte budgets are estimates. Tokenization and the actual server window vary by model.
+CLOUD_BYTES = 65536
+LOCAL_BYTES = 32768
+RECAP = ("Conversation checkpoint. Use the earlier requests and completed tool results below "
+         "to continue. Tools listed as completed may belong to the current request. "
+         "Use their results and avoid repeating completed actions.")
+_LIMIT = re.compile(
+    r"context[_ ](?:length|window)[_ ]exceeded|maximum context length|prompt[_ ](?:is )?too[_ ]long|"
+    r"(?:exceed|overflow|too (?:long|large)).{0,80}context (?:length|window|size)|"
+    r"context (?:length|window|size).{0,80}(?:exceed|too (?:small|short)|overflow)|"
+    r"input (?:token count|tokens|length).{0,80}exceeds|too many tokens in (?:the )?(?:input|prompt)",
+    re.I | re.S)
+
+
+class ContextTooLarge(Exception):
+    pass
+
+
+def is_context_error(exc):
+    status = getattr(exc, "status_code", None)
+    return status == 413 or (status in (400, 422, 500)
+                             and bool(_LIMIT.search(f"{getattr(exc, 'code', '')} {exc}")))
+
+
+def size(value):
+    def serialize(block):
+        if hasattr(block, "model_dump"):
+            return block.model_dump(exclude_none=True)
+        return vars(block)
+    return len(json.dumps(value, ensure_ascii=False, default=serialize).encode("utf-8"))
+
+
+def clip(text, limit):
+    data = text.encode("utf-8")
+    if len(data) <= limit:
+        return text
+    half = max(0, (limit - 5) // 2)
+    if not half:
+        return ""
+    return data[:half].decode("utf-8", "ignore") + " … " + data[-half:].decode("utf-8", "ignore")
+
+
+def excerpts(message):
+    role, content = message["role"], message.get("content")
+    if isinstance(content, str):
+        yield f"{role}: {clip(' '.join(content.split()), 550)}"
+    for call in message.get("tool_calls") or []:
+        yield f"called {call['function']['name']}: {clip(str(call['function']['arguments']), 220)}"
+    if isinstance(content, list):
+        for block in content:
+            get = block.get if isinstance(block, dict) else lambda k: getattr(block, k, None)
+            kind = get("type")
+            if kind == "text":
+                yield f"{role}: {clip(' '.join(get('text').split()), 550)}"
+            elif kind == "tool_use":
+                yield f"called {get('name')}: {clip(str(get('input')), 220)}"
+            elif kind == "tool_result":
+                yield f"tool: {clip(str(get('content')), 550)}"
+
+
+def shorter_results(exchange, limit):
+    """Keep call IDs, signatures and result blocks intact while abbreviating text payloads."""
+    shortened = []
+    for message in exchange:
+        content = message.get("content")
+        if message["role"] == "tool" and isinstance(content, str):
+            message = {**message, "content": clip(content, limit)}
+        elif message["role"] == "user" and isinstance(content, list):
+            blocks = []
+            for block in content:
+                if isinstance(block, dict) and block.get("type") == "tool_result":
+                    value = block.get("content")
+                    if isinstance(value, str):
+                        block = {**block, "content": clip(value, limit)}
+                blocks.append(block)
+            message = {**message, "content": blocks}
+        shortened.append(message)
+    return shortened
+
+
+def recap(previous, removed, budget):
+    lines = [line for line in previous.splitlines() if not line.startswith("[Deck status:")]
+    for message in removed:
+        lines.extend(excerpts(message))
+    goals = [line for line in lines if line.startswith("user:")]
+    actions = [line for line in lines if not line.startswith("user:")]
+    # Carry both the opening goal and recent corrections across successive checkpoints.
+    goals_text = "\n".join(dict.fromkeys(goals[:1] + goals[-4:]))
+    work_text = "\n".join(actions[-8:])
+    note = tools.recovery_note()
+    available = max(100, budget - len(note.encode("utf-8")) - 2)
+    goals_text = clip(goals_text, available // 2 if work_text else available)
+    work_text = clip(work_text, available - len(goals_text.encode("utf-8")))
+    return "\n".join(filter(None, (goals_text, work_text, note)))
+
+
+class ContextBudget:
+    def __init__(self, client, system, tool_list):
+        limit = LOCAL_BYTES if getattr(client, "api_key", None) == "local" else CLOUD_BYTES
+        schemas = [(t.name, t.description, t.input_schema) for t in tool_list]
+        self.limit = max(2048, limit - size(system) - size(schemas))
+        self.retries = 0
+
+    def compact(self, messages, *, rejected=False):
+        sizes = [size(m) for m in messages]
+        before = sum(sizes)
+        if not rejected and before <= self.limit:
+            return False
+        if rejected:
+            self.limit = min(self.limit, before // 2)
+        target = max(256, self.limit * 3 // 4)
+        start, previous = 0, ""
+        if (len(messages) >= 3 and messages[0] == {"role": "user", "content": RECAP}
+                and messages[1]["role"] == "assistant" and isinstance(messages[1]["content"], str)):
+            start, previous = 2, messages[1]["content"]
+        users = [i for i in range(start, len(messages))
+                 if messages[i]["role"] == "user" and isinstance(messages[i]["content"], str)]
+        if not users:
+            return False
+        latest = users[-1]
+        # Retain a suffix of complete user turns. The current request always survives verbatim.
+        cut = latest
+        keep_size = sum(sizes[latest:])
+        tail_budget = target * 2 // 3
+        for index in reversed(users[:-1]):
+            extra = sum(sizes[index:cut])
+            if keep_size + extra > tail_budget:
+                break
+            keep_size += extra
+            cut = index
+        removed = messages[start:cut]
+        tail = messages[cut:]
+        if keep_size > tail_budget and cut == latest:
+            # Drop whole assistant calls with ALL their results, never an orphan tool response.
+            end = latest + 1
+            shortened = None
+            while end < len(messages) and keep_size > tail_budget:
+                next_end = end + 1
+                while next_end < len(messages) and messages[next_end]["role"] != "assistant":
+                    next_end += 1
+                if next_end == len(messages):
+                    exchange = shorter_results(messages[end:next_end], max(100, tail_budget // 8))
+                    shortened_size = sizes[latest] + sum(size(m) for m in exchange)
+                    if shortened_size < keep_size and shortened_size <= target:
+                        shortened = exchange
+                        keep_size = shortened_size
+                        break
+                removed.extend(messages[end:next_end])
+                keep_size -= sum(sizes[end:next_end])
+                end = next_end
+            tail = [messages[latest], *(shortened or messages[end:])]
+        compacted = tail
+        if removed or previous:
+            summary = recap(previous, removed, min(4000, max(180, target - keep_size - 150)))
+            compacted = [{"role": "user", "content": RECAP},
+                         {"role": "assistant", "content": summary}, *tail]
+        after = sum(size(m) for m in compacted)
+        if after >= before:
+            return False
+        messages[:] = compacted
+        transcript.record("context_compacted", before_bytes=before, after_bytes=after,
+                          reason="provider_limit" if rejected else "history_size")
+        print(f"  Compacted chat history ({before:,} → {after:,} bytes).")
+        return True
+
+    def recover(self, messages):
+        if self.retries >= 4 or not self.compact(messages, rejected=True):
+            raise ContextTooLarge("The model's context window is too small for this request. "
+                                  "Split your message or choose a model with a larger window. "
+                                  "Your collected cards are still available.")
+        self.retries += 1

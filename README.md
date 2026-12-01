@@ -274,6 +274,18 @@ Each new chat writes a timestamped `.jsonl` file in `data/chat-logs/` (or `chat-
 
 Logging starts after sign-in and draft selection. The file includes the provider and model, your messages, AI replies, tool calls and results, command output, and errors. Each event is written as it happens, so you can share a partial log if chat stalls. Messages and tool results can contain personal text or filenames. The app masks configured provider keys. Use `python run.py chat --no-log` to turn logging off for a session.
 
+### Continuing a previous conversation
+
+Type `/continue` for a recap of the latest saved conversation, or ask “Continue our last chat and remind me which words we were working on.” To choose an older session, type `/history` and then `/continue` followed by its filename.
+
+Selecting a log sends an excerpt of that conversation to the current model. During this chat the model can read more of the selected log, including tool results, in small pages. This works across providers and with `--no-log`. To bring back the actual cards too, start chat with `--resume` and select the corresponding log.
+
+### Long conversations
+
+Chat automatically shortens older conversation history as it grows, including during a sequence of tool calls. It keeps your current message, recent exchanges, excerpts of earlier goals, and a note about the deck. Large tool results can be abbreviated. A terminal notice shows when compaction happens, and the full events stay in the chat log when logging is enabled.
+
+Compaction runs locally. If the provider still rejects the request for exceeding its context window, chat tries a shorter history. If the current message and required instructions alone are too large, chat asks you to split the message or use a larger model. You can still save the deck.
+
 ### Commands
 
 Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` to skip deck checkpoints. Use `/save` to export an Anki package or TSV.
