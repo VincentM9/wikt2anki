@@ -1,4 +1,4 @@
-"""A local, append-only diagnostic transcript for one chat session."""
+"""A local diagnostic transcript for one chat session."""
 
 import json
 import os
@@ -65,6 +65,14 @@ def error(exc):
 def current_path():
     log = _active.get()
     return log.path if log else None
+
+
+def clear():
+    log = _active.get()
+    if log is not None:
+        log.file.truncate(0)
+        log.file.seek(0)
+        log.failed = False
 
 
 def location():

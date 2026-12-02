@@ -68,7 +68,7 @@ class ToolLoopTests(unittest.TestCase):
         sent = client.chat.completions.create.call_args.kwargs
         self.assertEqual(sent["messages"][0], {"role": "system", "content": tools.SYSTEM})
         self.assertEqual({t["function"]["name"] for t in sent["tools"]},
-                         {"lookup_words", "remove_words", "list_words", "save_deck",
+                         {"lookup_words", "create_cards", "remove_words", "list_words", "save_deck",
                           "word_frequency", "common_words", "web_search", "read_web_page"})
 
     def test_claude_loop_mirrors_history_and_shows_refusals(self):
@@ -459,7 +459,7 @@ class StartupTests(unittest.TestCase):
     def test_no_web_removes_the_web_tools(self):
         sent = {}
 
-        def run_turn(client, model, messages, tool_list, system):
+        def run_turn(client, model, messages, tool_list, system, budget):
             sent.update(tools=[t.name for t in tool_list], system=system)
 
         self.start(["--base-url", "http://localhost:9/v1", "--model", "m", "--no-web"],
@@ -521,7 +521,7 @@ class ChatErrorTests(unittest.TestCase):
     """Errors during a turn are explained, and the session continues."""
 
     def run_error(self, error, provider="openrouter"):
-        def run_turn(client, model, messages, tool_list, system):
+        def run_turn(client, model, messages, tool_list, system, budget):
             raise error
 
         env = {"OPENROUTER_API_KEY": "sk-or-x", "ANTHROPIC_API_KEY": "sk-ant-x"}
@@ -585,6 +585,28 @@ class DeckToolTests(unittest.TestCase):
         self.assertIn("Saved 1 card(s)", result)
         self.assertTrue(os.path.exists("escape.tsv"))
         self.assertFalse(tools.unsaved)
+
+    def test_custom_cards_keep_existing_cards_and_survive_dictionary_lookup(self):
+        dictionary = tools.CardEntry([("Interjection", "hello", [])], "dictionary")
+        tools.cards["hola", "es"] = dictionary
+        with patch.object(tools, "checkpoint") as checkpoint, patch("builtins.print"):
+            result = tools.create_cards.call({"lang": "ES", "entries": [
+                {"front": "hola", "back": "overwrite"},
+                {"front": " ", "back": "missing front"},
+                {"front": "x", "back": "A < B"},
+                {"front": "x", "back": "duplicate"},
+            ]})
+        self.assertIn("Added 1 custom card(s)", result)
+        self.assertIn("Card 2 needs", result)
+        self.assertEqual(result.count("already exists"), 2)
+        self.assertTrue(tools.unsaved)
+        self.assertIs(tools.cards["hola", "es"], dictionary)
+        self.assertEqual(tools.cards["x", "es"].back_html(), "<div>A &lt; B</div>")
+        checkpoint.assert_called_once_with([("x", "es")])
+        with patch.object(tools, "offline_db", None), patch.object(tools, "fetch_definitions") as lookup:
+            result = tools.lookup_words.call({"words": ["x"], "lang": "es", "include_known": True})
+        self.assertIn("Kept custom answer", result)
+        lookup.assert_not_called()
 
     def test_remove_words_messages(self):
         for word, lang, gloss in [("chat", "fr", "cat"), ("chat", "en", "talk"), ("hola", "es", "hi")]:

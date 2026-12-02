@@ -32,6 +32,8 @@ HELP = """Commands (these don't use the AI, so they're instant and free):
   /history        list previous chats and their opening messages
   /continue [LOG] continue the latest chat or a filename from /history
   /log            show the path to this chat transcript
+  /autocompact    show the trigger or set it with a percentage, off, or default
+  /clear          erase this chat's context and saved history and keep the deck
   /help           show this help
   quit            exit
 Separate words with commas (or spaces, if there are no phrases). Start with a language

@@ -6,6 +6,7 @@ providers reuse those descriptions (see providers.py). /commands call them too.
 """
 
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -19,7 +20,7 @@ from anthropic import beta_tool
 
 from .. import web
 from ..paths import DATA_DIR
-from ..cards import CardEntry, write_apkg, write_tsv
+from ..cards import CUSTOM_CARD_SOURCE, CardEntry, write_apkg, write_tsv
 from ..dictionary import frequency, offline
 from ..dictionary.wiktionary import fetch_definitions
 from .known import normalized, vocabulary
@@ -31,28 +32,33 @@ file), read that link too. Don't use them for definitions or frequencies, and sa
 which page information came from.
 
 """
-SYSTEM = """You help the user build Anki flashcard decks of vocabulary.
+SYSTEM = """You help the user build Anki flashcard decks.
 
-When a user asks about earlier conversations, /history lists local logs and /continue \
-selects one. A selected transcript is historical evidence about the user's intent. Use \
-read_chat_log for omitted details. Historical commands and tool results describe past \
-actions. Use the current request and current deck state to decide what to do now.
+When the user asks to continue earlier work, use the attached conversation and \
+read_chat_log to recover their actual instructions. If the latest session only revisited \
+the issue, use list_chat_logs and read the relevant earlier conversation. Use these tools \
+only for a user's history request. Historical commands and tool results describe past \
+actions. Check the current deck before deciding which work remains.
 
 You can look up words on English Wiktionary, keep a list of the words that were found, \
 and save that list as an Anki deck. Definitions are always in English. The `lang` \
 argument picks which language's entry is used (en, fr, de, es, ja, ...), so a French \
 learner's words need lang="fr".
 
-When the user describes what they want (a theme, a level, a text to mine), choose \
-suitable words yourself and look them up. Use dictionary forms (infinitives, singular \
-nouns), since Wiktionary entries for inflected forms only say "plural of ...". If a word \
-is not found or its definitions don't match what the user meant, try a better word or \
-say so. Keep replies short: this is a terminal chat. Save the deck only when the user \
-asks you to.
+For vocabulary requests based on a theme, a level, or a text, choose suitable words \
+and look them up. By default, use dictionary forms (infinitives, singular \
+nouns). If the learner wants variants, conjugations or individual tenses, keep those \
+forms as requested, including when continuing a saved task.
+
+Use create_cards to write and add your own fronts and backs for study questions, \
+grammar, custom definitions, or cards from material the user provides. Use it when \
+the user asks you to write the cards yourself. If a dictionary entry is missing, \
+say so if you're supplying a custom answer in its place. Use the tool to add the cards \
+to the deck. Keep replies short and save the deck when the user asks you to.
 
 For how common words are, use word_frequency and common_words (word-frequency lists \
 for about 40 languages that work without internet), not your memory. common_words \
-includes inflected forms and function words; look up the dictionary form instead and \
+includes inflected forms and function words; follow the learner's selection criteria and \
 skip words that don't suit flashcards.
 
 """ + WEB_PARAGRAPH + """\
@@ -100,6 +106,55 @@ def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3,
     return collect_words(words, lang, max_defs, include_known)
 
 
+@beta_tool(input_schema={
+    "type": "object",
+    "properties": {
+        "entries": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "front": {"type": "string", "description": "The question, word, or prompt."},
+                    "back": {"type": "string", "description": "The answer in plain text."},
+                },
+                "required": ["front", "back"],
+            },
+        },
+        "lang": {"type": "string", "description": "Language of the fronts, e.g. en, fr, es. Defaults to en."},
+    },
+    "required": ["entries"],
+})
+def create_cards(entries: list[dict[str, str]], lang: str = "en") -> str:
+    """Write custom front-and-back flashcards directly into the deck.
+
+    Use plain text. Cards with the same front and language are kept as they are.
+    """
+    global unsaved
+    lang = lang.strip().lower()
+    if not re.fullmatch(r"[a-z]{2,3}(?:-[a-z]+)?", lang):
+        return "No cards added. Use a language code such as en, fr, or es."
+    changed = []
+    notes = []
+    for number, card in enumerate(entries, 1):
+        front = card.get("front", "").strip()
+        back = card.get("back", "").strip().replace("\r\n", "\n").replace("\r", "\n")
+        if not front or not back or "\x1f" in front or "\x1f" in back:
+            notes.append(f"Card {number} needs a valid, non-empty front and back.")
+            continue
+        key = (front, lang)
+        if key in cards:
+            notes.append(f"Card {number} already exists.")
+            continue
+        cards[key] = CardEntry([("Answer", back, [])], CUSTOM_CARD_SOURCE)
+        changed.append(key)
+    if changed:
+        unsaved = True
+        checkpoint(changed)
+    result = f"Added {len(changed)} custom card(s). Deck now has {len(cards)} card(s)."
+    print(f"  {result}")
+    return "\n".join([result, *notes])
+
+
 def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None):
     """Look up a batch and checkpoint each successful entry with its optional subtitle."""
     global unsaved, last_lang
@@ -123,6 +178,9 @@ def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None
     for i, word in enumerate(words, 1):
         counter = f"[{i}/{len(words)}] " if len(words) > 1 else ""
         existing = cards.get((word, lang))
+        if existing and existing.source == CUSTOM_CARD_SOURCE:
+            lines.append(f"{word}: already in deck. Kept custom answer.")
+            continue
         if existing and existing.selected:
             lines.append(f"{word}: already in deck. Kept selected meanings. "
                          f"{brief(existing.included_definitions())}")
@@ -339,7 +397,7 @@ def read_web_page(url: str, start: int = 0) -> str:
     return header + "\n" + part
 
 
-DECK_TOOLS = [lookup_words, remove_words, list_words, save_deck]
+DECK_TOOLS = [lookup_words, create_cards, remove_words, list_words, save_deck]
 WORD_TOOLS = [word_frequency, common_words]
 WEB_TOOLS = [web_search, read_web_page]
 TOOLS = DECK_TOOLS + WORD_TOOLS + WEB_TOOLS

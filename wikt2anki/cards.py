@@ -11,6 +11,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+CUSTOM_CARD_SOURCE = "Custom card"
+
+
 @dataclass(frozen=True)
 class SubtitleCue:
     filename: str
@@ -87,7 +90,11 @@ class CardEntry:
         return list(dict.fromkeys(texts))
 
     def back_html(self):
-        back = format_back(self.included_definitions())
+        if self.source == CUSTOM_CARD_SOURCE:
+            _, answer, _ = self.definitions[0]
+            back = "<div>" + "<br>".join(map(html.escape, answer.split("\n"))) + "</div>"
+        else:
+            back = format_back(self.included_definitions())
         if self.context:
             cue = self.context
             back += (f"<div class='example'>{html.escape(cue.text)}<br>"

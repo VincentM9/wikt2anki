@@ -265,6 +265,7 @@ Other things you can ask for:
 - **Words from a text:** paste a paragraph and ask for cards for the hard words in it.
 - **A topic or level:** for example, "30 GRE words about arguing".
 - **Changes to the list:** ask the AI to list what's in the deck so far, or to remove words.
+- **Custom flashcards** such as “Write and add five question-and-answer cards about when to use the Spanish subjunctive.” The model writes both sides and adds them directly, without a dictionary lookup. These cards are labeled “Custom card” and can be previewed with `/preview` and exported alongside vocabulary cards.
 
 The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the script from. Each message sent to the AI costs a small amount of API usage (or one of your free daily requests on OpenRouter). To leave, type `quit`. If you quit with unsaved changes, the script tells you.
 
@@ -278,13 +279,21 @@ Logging starts after sign-in and draft selection. The file includes the provider
 
 Type `/continue` for a recap of the latest saved conversation, or ask “Continue our last chat and remind me which words we were working on.” To choose an older session, type `/history` and then `/continue` followed by its filename.
 
+“Continue the work you were doing from the chat log” brings the last substantive conversation into the current request. All models, including local ones, receive the `list_chat_logs` and `read_chat_log` tools from the first turn. A general history request lets the model look back through earlier sessions. Selecting a specific filename shares that conversation. If the model requests broader access, the interactive chat can ask you first.
+
 Selecting a log sends an excerpt of that conversation to the current model. During this chat the model can read more of the selected log, including tool results, in small pages. This works across providers and with `--no-log`. To bring back the actual cards too, start chat with `--resume` and select the corresponding log.
+
+Type `/clear` to start fresh in the same chat. It erases the current session’s saved transcript and clears the model’s conversation, including any attached log or compaction summary. New messages go into the same log file when logging is enabled. Your deck, drafts, and other sessions’ logs are kept.
 
 ### Long conversations
 
-Chat automatically shortens older conversation history as it grows, including during a sequence of tool calls. It keeps your current message, recent exchanges, excerpts of earlier goals, and a note about the deck. Large tool results can be abbreviated. A terminal notice shows when compaction happens, and the full events stay in the chat log when logging is enabled.
+By default, chat shortens older history at **83% of the selected model’s context window**, including during tool calls. For a 65,536-token window, the default trigger is 54,395 tokens. Type `/autocompact` to see your setting, `/autocompact 90` to change it to 90%, or `/autocompact default` to restore 83%. You can choose any whole percentage from 1 to 100. The setting takes effect on the next model request and is saved for future chats under `WIKT2ANKI_DATA` (default `data/`). Use `/autocompact off` to compact only when the provider rejects an oversized request.
 
-Compaction runs locally. If the provider still rejects the request for exceeding its context window, chat tries a shorter history. If the current message and required instructions alone are too large, chat asks you to split the message or use a larger model. You can still save the deck.
+Where a counting endpoint is available, the app checks the upcoming prompt with its system instructions and tools. Otherwise it checks the provider’s reported input and output token usage before the next request. It keeps your current message, recent exchanges, excerpts of earlier goals, and a note about the deck. Large tool results can be abbreviated. A terminal notice shows when compaction happens, and the full events stay in the chat log when logging is enabled.
+
+The app detects the configured window from model or server metadata, with published defaults for recognized OpenAI models. For a server that omits its window size, pass the token capacity explicitly, for example `python run.py chat --context-window 32768`. Until the capacity is known, chat relies on overflow recovery.
+
+Compaction runs locally on the messages sent to the model. The saved JSONL transcript retains the full recorded messages and tool results. If the provider still rejects the request for exceeding its context window, chat tries a shorter history. If the current message and required instructions alone are too large, chat asks you to split the message or use a larger model. You can still save the deck.
 
 ### Commands
 

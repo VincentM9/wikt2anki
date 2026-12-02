@@ -2,12 +2,12 @@
 
 import json
 import re
+import tempfile
+from pathlib import Path
 
-from . import tools, transcript
+from . import context_window, tools, transcript
 
-# Byte budgets are estimates. Tokenization and the actual server window vary by model.
-CLOUD_BYTES = 65536
-LOCAL_BYTES = 32768
+COMPACT_PERCENT = 83
 RECAP = ("Conversation checkpoint. Use the earlier requests and completed tool results below "
          "to continue. Tools listed as completed may belong to the current request. "
          "Use their results and avoid repeating completed actions.")
@@ -21,6 +21,53 @@ _LIMIT = re.compile(
 
 class ContextTooLarge(Exception):
     pass
+
+
+def parse_threshold(value):
+    value = value.strip().lower()
+    if value == "default":
+        return COMPACT_PERCENT
+    if value == "off":
+        return None
+    if re.fullmatch(r"[0-9]{1,3}%?", value):
+        percent = int(value.rstrip("%"))
+        if 1 <= percent <= 100:
+            return percent
+    raise ValueError("Use /autocompact with a whole percentage from 1 to 100, off, or default.")
+
+
+def load_threshold(data_dir):
+    path = Path(data_dir) / "autocompact.txt"
+    try:
+        return parse_threshold(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError) as e:
+        print(f"Couldn't read {path}. Using {COMPACT_PERCENT}% for this chat. {e}")
+    return COMPACT_PERCENT
+
+
+def configure_threshold(budget, value, data_dir):
+    if value:
+        try:
+            budget.percent = parse_threshold(value)
+        except ValueError as e:
+            print(e)
+            return
+        folder = Path(data_dir)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=folder) as staging:
+                staged = Path(staging) / "autocompact.txt"
+                staged.write_text("off\n" if budget.percent is None else f"{budget.percent}\n",
+                                  encoding="utf-8")
+                staged.replace(folder / "autocompact.txt")
+        except OSError as e:
+            print(f"Couldn't save the setting for future chats. {e}")
+    if budget.percent is None:
+        print("Auto-compaction is off. Chat still retries if the provider rejects an oversized request.")
+    else:
+        print(f"Auto-compaction triggers at {budget.percent}% of the context window.")
 
 
 def is_context_error(exc):
@@ -102,20 +149,82 @@ def recap(previous, removed, budget):
 
 
 class ContextBudget:
-    def __init__(self, client, system, tool_list):
-        limit = LOCAL_BYTES if getattr(client, "api_key", None) == "local" else CLOUD_BYTES
-        schemas = [(t.name, t.description, t.input_schema) for t in tool_list]
-        self.limit = max(2048, limit - size(system) - size(schemas))
+    def __init__(self, client, system, tool_list, *, provider=None, model=None, window=None):
+        self.client, self.provider, self.model = client, provider, model
+        self.system = system
+        self.schemas = [{"name": t.name, "description": t.description, "input_schema": t.input_schema}
+                        for t in tool_list]
+        self.chat_tools = [{"type": "function", "function": {
+            "name": t["name"], "description": t["description"], "parameters": t["input_schema"]
+        }} for t in self.schemas]
+        self.window = window
+        self.percent = COMPACT_PERCENT
+        self.lookup_pending = window is None and provider is not None
+        self.retry_after_load = self.lookup_pending and provider == "local"
+        self.counter = {"claude": "claude", "local": "chat"}.get(provider)
+        self.reset_usage()
+
+    def reset_usage(self):
+        self.last_reply = None
+        self.used_tokens = None
         self.retries = 0
 
+    def observe(self, reply, input_tokens, output_tokens):
+        """Remember measured usage only while this reply belongs to the live conversation."""
+        self.last_reply = reply
+        self.used_tokens = None
+        if context_window.positive(input_tokens):
+            self.used_tokens = input_tokens + (context_window.positive(output_tokens) or 0)
+        if self.retry_after_load and not self.window:
+            self.lookup_pending = True
+        self.retry_after_load = False
+
+    def token_count(self, messages):
+        if self.counter:
+            api = self.client.with_options(timeout=5, max_retries=0)
+            if self.counter == "chat":
+                body = {"model": self.model, "messages": [{"role": "system", "content": self.system}, *messages],
+                        "tools": self.chat_tools}
+                try:
+                    result = api.post("/chat/completions/input_tokens", body=body, cast_to=object)
+                    if context_window.positive(result.get("input_tokens")):
+                        return result["input_tokens"], "counted"
+                except context_window.METADATA_ERRORS:
+                    pass
+                self.counter = "local_messages"
+            try:
+                if self.counter == "claude":
+                    count = api.beta.messages.count_tokens(model=self.model, system=self.system,
+                                                           messages=messages, tools=self.schemas).input_tokens
+                else:
+                    body = {"model": self.model, "system": self.system, "tools": self.schemas,
+                            "messages": context_window.anthropic_messages(messages)}
+                    count = api.post("/messages/count_tokens", body=body, cast_to=object).get("input_tokens")
+                if context_window.positive(count):
+                    return count, "counted"
+            except context_window.METADATA_ERRORS:
+                pass
+            self.counter = None
+        if self.used_tokens and any(msg is self.last_reply for msg in reversed(messages)):
+            return self.used_tokens, "reported"
+        return None, None
+
     def compact(self, messages, *, rejected=False):
+        if not rejected and self.percent is None:
+            return False
+        if self.lookup_pending and not rejected:
+            self.window = context_window.window_tokens(self.client, self.provider, self.model)
+            self.lookup_pending = False
+        count = method = None
+        if not rejected:
+            if not self.window:
+                return False
+            count, method = self.token_count(messages)
+            if count is None or count * 100 < self.window * self.percent:
+                return False
         sizes = [size(m) for m in messages]
         before = sum(sizes)
-        if not rejected and before <= self.limit:
-            return False
-        if rejected:
-            self.limit = min(self.limit, before // 2)
-        target = max(256, self.limit * 3 // 4)
+        target = max(256, before * 3 // (8 if rejected else 4))
         start, previous = 0, ""
         if (len(messages) >= 3 and messages[0] == {"role": "user", "content": RECAP}
                 and messages[1]["role"] == "assistant" and isinstance(messages[1]["content"], str)):
@@ -165,12 +274,22 @@ class ContextBudget:
         if after >= before:
             return False
         messages[:] = compacted
+        self.last_reply = self.used_tokens = None
         transcript.record("context_compacted", before_bytes=before, after_bytes=after,
-                          reason="provider_limit" if rejected else "history_size")
-        print(f"  Compacted chat history ({before:,} → {after:,} bytes).")
+                          input_tokens=count, context_window=self.window, token_count_method=method,
+                          threshold_percent=self.percent,
+                          reason="provider_limit" if rejected else "context_threshold")
+        detail = "provider limit" if rejected else f"{count:,}/{self.window:,} tokens, {method}"
+        print(f"  Compacted model context ({detail}).")
         return True
 
-    def recover(self, messages):
+    def recover(self, messages, error=None):
+        if not self.window and error is not None:
+            # Some backends first disclose the configured capacity in their rejection.
+            match = re.search(r"(?:maximum context length is |in the context \()(\d[\d,]*)",
+                              str(error), re.I)
+            if match:
+                self.window = context_window.positive(int(match[1].replace(",", "")))
         if self.retries >= 4 or not self.compact(messages, rejected=True):
             raise ContextTooLarge("The model's context window is too small for this request. "
                                   "Split your message or choose a model with a larger window. "

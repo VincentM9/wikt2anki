@@ -59,9 +59,20 @@ class FakeModelServer(BaseHTTPRequestHandler):
             first_line = last["content"].splitlines()[0]
             message = {"role": "assistant", "content": f"The web says: {first_line}"}
             finish = "stop"
+        elif last["role"] == "tool" and last["content"].startswith("Added 2 custom"):
+            message = {"role": "assistant", "content": "Added two custom cards."}
+            finish = "stop"
         elif last["role"] == "tool":
             message = {"role": "assistant", "content": "Added chat to your deck."}
             finish = "stop"
+        elif "write custom cards" in last["content"] and "create_cards" in tool_names:
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_custom", "type": "function", "function": {
+                    "name": "create_cards", "arguments": json.dumps({"entries": [
+                        {"front": "What does x < 2 mean?", "back": "x is less than two.\nExample: x = 1."},
+                        {"front": "What does x > 2 mean?", "back": "x is greater than two."},
+                    ]})}}]}
+            finish = "tool_calls"
         elif "search the web" in last["content"]:
             if "web_search" not in tool_names:
                 message = {"role": "assistant", "content": "I have no web search tool."}
@@ -200,6 +211,28 @@ class EndToEndTests(unittest.TestCase):
                                 capture_output=True, cwd=self.root, env=self.env, timeout=60, check=True)
         self.assertIn("Chat logging is off", result.stdout)
         self.assertFalse((self.root / "chat-logs").exists())
+
+    def test_model_creates_custom_cards_that_resume_and_export(self):
+        command = [sys.executable, *CHAT, "--no-menu", "--base-url", self.base_url, "--model",
+                   "fake-model", "--no-web"]
+        def chat(inputs, *args):
+            return subprocess.run([*command, *args], input=inputs, text=True, encoding="utf-8",
+                                  capture_output=True, cwd=self.root, env=self.env, timeout=60, check=True)
+
+        result = chat("write custom cards about inequalities\nquit\n")
+        self.assertIn("Added two custom cards.", result.stdout)
+        result = chat("/preview\n/save deck.apkg\n/save deck.tsv\nquit\n", "--resume")
+        self.assertIn("x is greater than two.", result.stdout)
+        self.assertIn("Source: Custom card", result.stdout)
+        self.assertIn("x is less than two.<br>Example: x = 1.",
+                      (self.root / "deck.tsv").read_text(encoding="utf-8"))
+        with zipfile.ZipFile(self.root / "deck.apkg") as package:
+            package.extract("collection.anki2", self.root)
+        with closing(sqlite3.connect(self.root / "collection.anki2")) as db:
+            fields = {row[0] for row in db.execute("SELECT flds FROM notes")}
+        self.assertEqual(len(fields), 2)
+        self.assertIn("What does x &lt; 2 mean?\x1f<div>x is less than two.<br>Example: x = 1.</div>"
+                      "\x1fCustom card", fields)
 
     def test_resume_in_another_process_without_a_prompt(self):
         command = [sys.executable, *CHAT, "--no-menu", "--base-url", self.base_url,

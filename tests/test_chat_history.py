@@ -38,14 +38,14 @@ class ChatHistoryTests(unittest.TestCase):
         with selected.open("ab") as f:
             f.write(b'{"event": "us')
         seen = []
-        def turn(client, model, messages, tool_list, system):
+        def turn(client, model, messages, tool_list, system, budget):
             text = messages[-1]["content"]
             seen.append(text)
             if len(seen) == 1:
-                self.assertEqual(tool_list, [])
+                self.assertEqual([t.name for t in tool_list], ["list_chat_logs", "read_chat_log"])
                 self.assertEqual(text, "hello")
             else:
-                reader, = tool_list
+                _, reader = tool_list
                 self.assertIn("Spanish sailing terms", text)
                 self.assertIn("Next up: navigation.", text)
                 self.assertNotIn("unrelated private topic", text)
@@ -67,7 +67,7 @@ class ChatHistoryTests(unittest.TestCase):
                          {"event": "user", "text": "quit"})
         os.utime(empty, (2000000000, 2000000000))
         seen = []
-        def turn(client, model, messages, tool_list, system):
+        def turn(client, model, messages, tool_list, system, budget):
             seen.append(messages[-1]["content"])
             if len(seen) == 1:
                 raise RuntimeError("lost connection")
@@ -77,6 +77,87 @@ class ChatHistoryTests(unittest.TestCase):
         self.assertTrue(seen[0].endswith("add five words"))
         self.assertIn("Use 40 travel words", seen[1])
         self.assertEqual(seen[2], "thanks")
+
+    def test_clear_forgets_context_and_truncates_only_the_current_log(self):
+        prior = self.log("chat-past.jsonl", {"event": "user", "text": "Previous private lesson"})
+        snapshot = prior.read_bytes()
+        calls = []
+
+        def turn(client, model, messages, tool_list, system, budget):
+            calls.append((list(messages), budget.last_reply, budget.used_tokens, tool_list[-1].call({})))
+            if len(calls) == 1:
+                tools.cards[("en", "apple")] = object()
+                tools.recent_saves.append("private-export.apkg")
+                budget.observe(messages[-1], 8000, 50)
+                transcript.record("tool_result", content="private result")
+                # A failed continuation leaves its excerpt pending until a successful turn.
+                raise RuntimeError("private interruption")
+
+        with patch("sys.stdin.isatty", return_value=False):
+            out = self.chat(["/continue", "/clear", "A fresh request"], turn, logging=True)
+        self.assertIn("Cleared this chat", out)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Previous private lesson", calls[0][3])
+        messages, last_reply, used, reader = calls[1]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("apple", messages[0]["content"])
+        self.assertTrue(messages[0]["content"].endswith("A fresh request"))
+        self.assertNotIn("private", messages[0]["content"])
+        self.assertNotIn("interrupted", messages[0]["content"])
+        self.assertIsNone(last_reply)
+        self.assertIsNone(used)
+        self.assertIn("Ask the user", reader)
+        self.assertEqual(prior.read_bytes(), snapshot)
+        current, = set((self.root / "chat-logs").iterdir()) - {prior}
+        rows = [json.loads(line) for line in current.read_text().splitlines()]
+        self.assertEqual([r["event"] for r in rows], ["session_start", "user", "user"])
+        self.assertEqual(rows[1]["text"], "A fresh request")
+
+    def test_autocompact_setting_survives_clear_and_new_chats_without_logging(self):
+        observed = []
+        def turn(client, model, messages, tool_list, system, budget):
+            observed.append((budget.percent, len(messages)))
+        out = self.chat(["/autocompact", "/autocompact 95%", "hello", "/clear", "fresh",
+                         "/autocompact 101", "again"], turn)
+        self.assertIn("83%", out)
+        self.assertIn("95%", out)
+        self.assertIn("1 to 100", out)
+        self.chat(["next chat", "/autocompact off", "again"], turn)
+        self.chat(["next chat", "/autocompact default", "again"], turn)
+        self.assertEqual(observed, [(95, 1), (95, 1), (95, 2), (95, 1), (None, 2),
+                                    (None, 1), (83, 2)])
+        self.assertFalse(list((self.root / "chat-logs").iterdir()))
+
+    def test_reported_continuation_recovers_actual_intent_after_a_failed_session(self):
+        work = self.log("chat-work.jsonl", {"event": "user", "text": "Continue the work from chat log"},
+                        {"event": "assistant", "text": "x" * 12000},
+                        {"event": "user", "text": "Include every variant and tense of viajar."},
+                        {"event": "tool_result", "content": "Looked up viajé"})
+        failed = self.log("chat-failed.jsonl", {"event": "user", "text": "Continue the work from chat log"},
+                          {"event": "assistant", "text": "I cannot access earlier work."})
+        os.utime(failed, (2000000000, 2000000000))
+        def turn(client, model, messages, tool_list, system, budget):
+            self.assertIn(work.name, messages[-1]["content"])
+            self.assertIn("Include every variant and tense", messages[-1]["content"])
+            catalog, reader = tool_list
+            self.assertIn(failed.name, catalog.call({}))
+            self.assertIn("Looked up viajé", reader.call({"start": 12000}))
+            self.assertIn("I cannot access", reader.call({"filename": failed.name}))
+        self.chat(["continue the work you were doing from the chat log"], turn)
+
+    def test_tools_are_callable_on_first_turn_and_lazy_about_disclosure(self):
+        self.log("chat-past.jsonl", {"event": "user", "text": "my private lesson"})
+        chats = history.ChatHistory(self.root)
+        catalog, reader = chats.tools
+        with patch("sys.stdin.isatty", return_value=False):
+            self.assertNotIn("private", catalog.call({}))
+            self.assertNotIn("private", reader.call({}))
+            self.assertIsNone(chats.selected)
+        with patch("sys.stdin.isatty", return_value=True), patch("sys.stdout.isatty", return_value=True), \
+                patch("builtins.input", return_value="y") as approve:
+            self.assertIn("my private lesson", reader.call({}))
+            self.assertIn("my private lesson", catalog.call({}))
+            approve.assert_called_once()
 
     def test_outside_paths_and_missing_chats_are_handled_locally(self):
         path = self.root / "secret"
@@ -98,7 +179,9 @@ class ChatHistoryTests(unittest.TestCase):
         path = self.log("chat-big.jsonl", {"event": "user", "text": "Original aim"},
                         {"event": "assistant", "text": "a" * 12000},
                         {"event": "user", "text": "Only include verbs"})
-        excerpt, reader = history.load(path)
+        chats = history.ChatHistory(self.root)
+        excerpt = chats.select(path.name)
+        _, reader = chats.tools
         self.assertLess(len(excerpt), 6200)
         self.assertIn("Original aim", excerpt)
         self.assertIn("Only include verbs", excerpt)

@@ -28,7 +28,7 @@ GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 
-def run_turn_claude(client, model, messages, tool_list=None, system=None):
+def run_turn_claude(client, model, messages, tool_list=None, system=None, budget=None):
     """Send the conversation to Claude and run tools until it replies. Appends to `messages`.
 
     `tool_list` and `system` default to all the tools and their system prompt."""
@@ -38,7 +38,7 @@ def run_turn_claude(client, model, messages, tool_list=None, system=None):
         options = {"output_config": {"effort": "medium"},
                    "betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
     tool_list, system = tool_list or tools.TOOLS, system or tools.SYSTEM
-    budget = ContextBudget(client, system, tool_list)
+    budget = budget or ContextBudget(client, system, tool_list)
     budget.compact(messages)
     while True:
         runner = client.beta.messages.tool_runner(
@@ -51,7 +51,7 @@ def run_turn_claude(client, model, messages, tool_list=None, system=None):
             except anthropic.APIStatusError as exc:
                 if not is_context_error(exc):
                     raise
-                budget.recover(messages)
+                budget.recover(messages, exc)
 
 
 def _claude_batch(runner, messages, budget):
@@ -64,6 +64,10 @@ def _claude_batch(runner, messages, budget):
         # The runner keeps its own copy of the history, so mirror it for the next turn.
         messages.append({"role": "assistant", "content": message.content})
         usage = getattr(message, "usage", None)
+        if usage:
+            input_tokens = sum(getattr(usage, field, 0) or 0 for field in
+                               ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+            budget.observe(messages[-1], input_tokens, getattr(usage, "output_tokens", None))
         transcript.record("model_reply", stop_reason=message.stop_reason,
                           input_tokens=getattr(usage, "input_tokens", None),
                           output_tokens=getattr(usage, "output_tokens", None))
@@ -88,34 +92,32 @@ def _claude_batch(runner, messages, budget):
     return True
 
 
-def run_turn_openai(client, model, messages, tool_list=None, system=None):
+def run_turn_openai(client, model, messages, tool_list=None, system=None, budget=None):
     """Same as run_turn_claude, for the Chat Completions API that OpenAI, Gemini,
     OpenRouter and the local servers share."""
     tool_list = tool_list or tools.TOOLS
-    schemas = [{"type": "function",
-                "function": {"name": t.name, "description": t.description,
-                             "parameters": t.input_schema}}
-               for t in tool_list]
     import openai
     system = system or tools.SYSTEM
-    budget = ContextBudget(client, system, tool_list)
+    budget = budget or ContextBudget(client, system, tool_list)
     by_name = {t.name: t for t in tool_list}
     while True:
         budget.compact(messages)
         try:
             resp = client.chat.completions.create(
                 model=model, messages=[{"role": "system", "content": system}, *messages],
-                tools=schemas)
+                tools=budget.chat_tools)
         except openai.APIStatusError as exc:
             if not is_context_error(exc):
                 raise
-            budget.recover(messages)
+            budget.recover(messages, exc)
             continue
         budget.retries = 0
         msg = resp.choices[0].message
         # Keep the whole message: Gemini attaches thought signatures it needs back next time.
         messages.append(msg.model_dump(exclude_none=True))
         usage = getattr(resp, "usage", None)
+        budget.observe(messages[-1], getattr(usage, "prompt_tokens", None),
+                       getattr(usage, "completion_tokens", None))
         transcript.record("model_reply", stop_reason=resp.choices[0].finish_reason,
                           input_tokens=getattr(usage, "prompt_tokens", None),
                           output_tokens=getattr(usage, "completion_tokens", None))

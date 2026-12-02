@@ -29,7 +29,7 @@ from ..paths import DATA_DIR, DEFAULT_DB, prepare_default_db
 from .drafts import Draft
 from . import auth, history, local, tools, transcript
 from .commands import run_command
-from .compaction import ContextTooLarge
+from .compaction import ContextBudget, ContextTooLarge, configure_threshold, load_threshold
 from .models import check_gemini_model, cloud_model_choices
 from .providers import (PROVIDERS, ask_for_key, ask_for_provider,
                         check_key, guess_provider, make_client,
@@ -41,6 +41,8 @@ def parse_args():
     p.add_argument("--provider", choices=PROVIDERS,
                    help="which AI to use (default: worked out from the API key)")
     p.add_argument("--model", help="model name (default depends on the provider)")
+    p.add_argument("--context-window", type=int, metavar="TOKENS",
+                   help="set the model context window in tokens (default: detect from provider)")
     p.add_argument("--base-url", metavar="URL",
                    help="address of a local model server, for servers that aren't found "
                         "automatically (implies --provider local)")
@@ -63,6 +65,8 @@ def parse_args():
                    help="log in to OpenRouter in the browser instead of pasting a key "
                         "(implies --provider openrouter)")
     args = p.parse_args()
+    if args.context_window is not None and args.context_window < 1:
+        p.error("--context-window must be a positive token count")
     if args.base_url and args.provider is None:
         args.provider = "local"
     if args.login:
@@ -177,10 +181,21 @@ def connect(args, from_dotenv):
     return api, client, run_turn, provider
 
 
-def chat(api, client, run_turn, provider, model, tool_list, system):
+def chat(api, client, run_turn, provider, model, tool_list, system, window=None):
     """Read messages until the user quits, running each through the AI and its tools."""
     messages = []
-    history_tool = pending_context = None
+    previous_chats = history.ChatHistory(DATA_DIR)
+    active_tools = [*tool_list, *previous_chats.tools]
+
+    def log_start():
+        transcript.record("session_start", provider=provider, model=model,
+                          offline=bool(tools.offline_db), web=any(t in tools.WEB_TOOLS for t in tool_list),
+                          deck_words=len(tools.cards))
+
+    log_start()
+    budget = ContextBudget(client, system, active_tools, provider=provider, model=model, window=window)
+    budget.percent = load_threshold(DATA_DIR)
+    pending_context = None
     interrupted_changes = False
     changed_by_user = bool(tools.cards)
     tools.recent_saves.clear()
@@ -196,34 +211,45 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
         if text.lower() in ("quit", "exit"):
             break
         command, _, selector = text.partition(" ")
+        if command == "/autocompact":
+            configure_threshold(budget, selector.strip(), DATA_DIR)
+            continue
+        if command == "/clear":
+            if selector:
+                print("Use /clear by itself to erase this chat.")
+                continue
+            messages.clear()
+            previous_chats.reset()
+            budget.reset_usage()
+            pending_context = None
+            interrupted_changes = False
+            changed_by_user = bool(tools.cards)
+            tools.recent_saves.clear()
+            try:
+                transcript.clear()
+            except OSError as e:
+                print(f"Cleared model context, but couldn't erase this chat's saved history. {e}")
+            else:
+                log_start()
+                print("Cleared this chat's context and history. Your deck is still available.")
+            continue
         if command in ("/history", "/continue") or history.wants_latest(text):
             try:
-                available = history.logs(DATA_DIR, transcript.current_path())
-                if not available:
-                    print("No previous chat logs found.")
-                    continue
                 if command == "/history":
-                    for path in available:
-                        print(f"{path.name}  {history.first_prompt(path) or '(no conversation)'}")
+                    print(previous_chats.listing())
                     continue
                 name = selector.strip() if command == "/continue" else ""
-                if name in ("", "latest"):
-                    path = next((p for p in available if history.first_prompt(p)), None)
-                    if path is None:
-                        print("No previous conversation found in the saved logs.")
-                        continue
-                else:
-                    path = next((p for p in available if p.name == name), None)
-                if path is None:
-                    print("Unknown chat log. Type /history to see the available filenames.")
-                    continue
-                excerpt, history_tool = history.load(path)
+                resume_work = command != "/continue" and any(
+                    word in text.lower().split() for word in ("continue", "resume"))
+                excerpt = previous_chats.select(name, resume_work=resume_work)
+                previous_chats.allow_browsing = name in ("", "latest")
             except (OSError, ValueError) as e:
                 print(f"Couldn't read the previous chat: {e}")
                 continue
-            print(f"Continuing from {path.name}.")
-            pending_context = f"Previous conversation ({path.name}):\n{excerpt}"
-            transcript.record("history_context", source=path.name, text=excerpt)
+            source = previous_chats.selected.name
+            print(f"Continuing from {source}.")
+            pending_context = f"Previous conversation ({source}):\n{excerpt}"
+            transcript.record("history_context", source=source, text=excerpt)
             if command == "/continue":
                 text = "Summarize where we left off and identify the next step."
         if text.startswith("/"):
@@ -244,8 +270,8 @@ def chat(api, client, run_turn, provider, model, tool_list, system):
             content = f"{pending_context}\n\nCurrent session: {tools.recovery_note()}\n\n{text}"
         turn_messages = [*messages, {"role": "user", "content": content}]
         try:
-            active_tools = [*tool_list, history_tool] if history_tool else tool_list
-            run_turn(client, model, turn_messages, active_tools, system)
+            budget.retries = 0
+            run_turn(client, model, turn_messages, active_tools, system, budget)
         except ContextTooLarge as e:
             transcript.error(e)
             print(f"\n{e}")
@@ -426,11 +452,8 @@ def main():
         keys = [os.environ.get(env) for env, _ in PROVIDERS.values() if env]
         keys.append(getattr(client, "api_key", None))
         with transcript.session(DATA_DIR, not args.no_log, keys):
-            transcript.record("session_start", provider=provider, model=model,
-                              offline=bool(tools.offline_db), web=not args.no_web,
-                              deck_words=len(tools.cards))
             try:
-                chat(api, client, run_turn, provider, model, tool_list, system)
+                chat(api, client, run_turn, provider, model, tool_list, system, args.context_window)
             except Exception as e:
                 transcript.error(e)
                 raise

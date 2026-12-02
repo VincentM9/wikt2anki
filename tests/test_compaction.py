@@ -1,3 +1,5 @@
+import json
+import tempfile
 import unittest
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, Mock, patch
@@ -10,7 +12,7 @@ except ImportError:
 import anthropic
 import openai
 
-from wikt2anki.chat import app, compaction, providers, tools
+from wikt2anki.chat import app, compaction, context_window, providers, tools, transcript
 
 
 def user(text):
@@ -36,7 +38,10 @@ class CompactionTests(unittest.TestCase):
 
     def test_multiple_turns_retain_goal_and_current_request_without_rewriting_input(self):
         budget = compaction.ContextBudget(None, "sys", [])
-        budget.limit = 3000
+        budget.window = 750
+        counter = patch.object(budget, "token_count", return_value=(800, "counted"))
+        counter.start()
+        self.addCleanup(counter.stop)
         latest = user("Only include verbs.")
         messages = [*earlier_turn(), latest]
         with patch("builtins.print"):
@@ -50,6 +55,88 @@ class CompactionTests(unittest.TestCase):
         self.assertIn("Only include verbs", messages[1]["content"])
         self.assertEqual(messages[-1], user("continue"))
         self.assertEqual(sum(m == user(compaction.RECAP) for m in messages), 1)
+
+    def test_configured_window_counts_whole_request_and_triggers_at_83_percent(self):
+        client = Mock()
+        api = client.with_options.return_value
+        api.get.return_value = {"data": [{"id": "small", "meta": {"n_ctx": 2048}},
+                                         {"id": "loaded", "meta": {"n_ctx": 65536}}]}
+        api.post.side_effect = [{"input_tokens": 54394}, {"input_tokens": 54395}]
+        budget = compaction.ContextBudget(client, "system", [tools.list_words],
+                                          provider="local", model="loaded")
+        messages = [*earlier_turn(), user("Continue")]
+        with patch("builtins.print"):
+            self.assertFalse(budget.compact(messages))
+            self.assertTrue(budget.compact(messages))
+        api.get.assert_called_once()
+        body = api.post.call_args.kwargs["body"]
+        self.assertEqual(body["messages"][0], {"role": "system", "content": "system"})
+        self.assertEqual(body["tools"][0]["function"]["name"], "list_words")
+
+    def test_unknown_capacity_does_not_compact_on_byte_size(self):
+        messages = [user("hello"), {"role": "assistant", "content": "x" * 100_000}, user("more")]
+        budget = compaction.ContextBudget(None, "sys", [])
+        self.assertFalse(budget.compact(messages))
+        budget.observe(messages[1], 7900, 100)
+        budget.window = 10000
+        self.assertFalse(budget.compact(messages))
+        budget.observe(messages[1], 8200, 100)
+        with patch("builtins.print"):
+            self.assertTrue(budget.compact(messages))
+
+    def test_custom_trigger_and_overflow_recovery_when_disabled(self):
+        messages = [*earlier_turn(), user("Continue")]
+        budget = compaction.ContextBudget(None, "sys", [], window=1000)
+        budget.percent = 90
+        with patch.object(budget, "token_count", side_effect=[(899, "counted"), (900, "counted")]), \
+                patch("builtins.print"):
+            self.assertFalse(budget.compact(messages))
+            self.assertTrue(budget.compact(messages))
+
+        budget = compaction.ContextBudget(None, "sys", [], provider="local")
+        budget.percent = None
+        messages = [*earlier_turn(), user("Continue")]
+        with patch.object(context_window, "window_tokens") as lookup, \
+                patch.object(budget, "token_count") as count, patch("builtins.print"):
+            self.assertFalse(budget.compact(messages))
+            budget.recover(messages)
+            lookup.assert_not_called()
+            count.assert_not_called()
+        self.assertEqual(messages[0], user(compaction.RECAP))
+
+    def test_loaded_instance_and_cloud_capacities(self):
+        client = Mock(base_url="http://localhost:1234/v1/")
+        api = client.with_options.return_value
+        api.get.side_effect = [
+            {"data": [{"id": "other"}, {"id": "m"}]}, {"models": []},
+            {"models": [{"key": "m", "max_context_length": 131072, "loaded_instances": [
+                {"id": "chosen", "config": {"context_length": 8192}}]}]}]
+        self.assertEqual(context_window.window_tokens(client, "local", "m"), 8192)
+        api.get.side_effect = None
+        api.get.return_value = {"inputTokenLimit": 1000000}
+        self.assertEqual(context_window.window_tokens(client, "gemini", "m"), 1000000)
+        api.get.return_value = {"data": [{"id": "router/m", "context_length": 128000}]}
+        self.assertEqual(context_window.window_tokens(client, "openrouter", "router/m"), 128000)
+        api.models.retrieve.return_value = NS(max_input_tokens=200000)
+        self.assertEqual(context_window.window_tokens(client, "claude", "m"), 200000)
+        self.assertEqual(context_window.window_tokens(client, "openai", "gpt-5"), 400000)
+
+    def test_local_message_counter_preserves_parallel_tool_results(self):
+        def call(i):
+            return {"id": str(i), "function": {"name": "lookup", "arguments": '{"word":"a"}'}}
+        messages = [user("hi"), {"role": "assistant", "content": None, "tool_calls": [call(1), call(2)]},
+                    {"role": "tool", "tool_call_id": "1", "content": "first"},
+                    {"role": "tool", "tool_call_id": "2", "content": "second"}]
+        client = Mock()
+        counter = client.with_options.return_value.post
+        counter.side_effect = [error(openai, 404, "not supported"), {"input_tokens": 51}, {"input_tokens": 52}]
+        budget = compaction.ContextBudget(client, "sys", [], provider="local", model="m", window=1000)
+        self.assertFalse(budget.compact(messages))
+        self.assertFalse(budget.compact(messages))
+        self.assertEqual(counter.call_args.args[0], "/messages/count_tokens")
+        native = counter.call_args.kwargs["body"]["messages"]
+        self.assertEqual([b["tool_use_id"] for b in native[-1]["content"]], ["1", "2"])
+        self.assertEqual([b["input"] for b in native[-2]["content"]], [{"word":"a"}] * 2)
 
     def test_provider_overflow_after_tools_retries_only_request(self):
         client = Mock()
@@ -68,8 +155,13 @@ class CompactionTests(unittest.TestCase):
                             error(openai, 400, "maximum context length exceeded"),
                             NS(choices=[NS(message=final, finish_reason="stop")])]
         messages = [user("Save my deck")]
-        with patch("builtins.print"):
+        with tempfile.TemporaryDirectory() as folder, patch("builtins.print"), \
+                transcript.session(folder, True, []):
             providers.run_turn_openai(client, "model", messages, [tool], "system")
+            rows = [json.loads(line) for line in transcript.current_path().read_text().splitlines()]
+            self.assertIn("context_compacted", [row["event"] for row in rows])
+            result, = [row["content"] for row in rows if row["event"] == "tool_result"]
+            self.assertEqual(result, tool.call.return_value)
         self.assertEqual(send.call_count, 3)
         tool.call.assert_called_once_with({})
         sent = send.call_args.kwargs["messages"]
@@ -93,8 +185,9 @@ class CompactionTests(unittest.TestCase):
             snapshots.append(list(kwargs["messages"]))
             return (first, second)[len(snapshots) - 1]
         client.beta.messages.tool_runner.side_effect = make
-        with patch.object(compaction, "CLOUD_BYTES", 3000), patch("builtins.print"):
-            providers.run_turn_claude(client, "model", [user("Show my deck")], [tools.list_words])
+        budget = compaction.ContextBudget(client, "sys", [tools.list_words], window=750)
+        with patch("builtins.print"), patch.object(budget, "token_count", side_effect=[(10, "counted"), (8200, "counted")]):
+            providers.run_turn_claude(client, "model", [user("Show my deck")], [tools.list_words], "sys", budget)
         self.assertEqual(len(snapshots), 2)
         self.assertEqual(snapshots[1][-2]["content"], [block])
         result, = snapshots[1][-1]["content"]
