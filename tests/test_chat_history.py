@@ -171,9 +171,10 @@ class ChatHistoryTests(unittest.TestCase):
 
     def test_current_log_excluded_with_relative_data_path(self):
         prior = self.log("chat-older.jsonl", {"event": "user", "text": "make cards"})
-        relative = os.path.relpath(self.root)
-        with patch("builtins.print"), transcript.session(relative, True, []):
-            self.assertEqual(history.logs(relative, transcript.current_path()), [prior])
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.root)
+        with patch("builtins.print"), transcript.session(".", True, []):
+            self.assertEqual(history.logs(".", transcript.current_path()), [prior.resolve()])
 
     def test_large_dialogue_preserves_opening_and_latest_intent(self):
         path = self.log("chat-big.jsonl", {"event": "user", "text": "Original aim"},
