@@ -1,5 +1,6 @@
 import csv
 import gzip
+import html
 import json
 import os
 import sqlite3
@@ -13,7 +14,7 @@ import anthropic
 import genanki
 
 from wikt2anki import cards
-from wikt2anki.chat import app, commands, providers, tools
+from wikt2anki.chat import app, commands, known, providers, tools
 from wikt2anki.dictionary import offline
 
 
@@ -28,6 +29,9 @@ class OfflineDB:
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+        data_dir = patch.object(known, "DATA_DIR", self.root)
+        data_dir.start()
+        self.addCleanup(data_dir.stop)
         self.db = str(self.root / "words.db")
         self.dump = str(self.root / "words.jsonl.gz")
         self.addCleanup(self.close_lookup)
@@ -77,12 +81,15 @@ class DeckTests(OfflineDB, unittest.TestCase):
 
     def test_tsv_round_trip(self):
         path = self.root / "deck.tsv"
-        back = '<ol><li>one\r\ntwo\t"quoted"</li></ol>'
-        cards.write_tsv([("<x>", back, "source", "fr")], path)
+        fronts = ["<x>", 'say "hello"', "uno\tdos", "viajé"]
+        answers = ["one\ntwo", "one\r\ntwo", '<ol><li>one\t"two"</li></ol>', "雪"]
+        rows = [(front, answer, "source", "es") for front in fronts for answer in answers]
+        cards.write_tsv(rows, path)
         with path.open(newline="", encoding="utf-8") as f:
             self.assertEqual(f.readline().strip(), "#separator:tab")
             self.assertEqual(f.readline().strip(), "#html:true")
-            self.assertEqual(list(csv.reader(f, delimiter="\t")), [["&lt;x&gt;", back, "source"]])
+            self.assertEqual(list(csv.reader(f, delimiter="\t")),
+                             [[html.escape(front), answer, source] for front, answer, source, _ in rows])
 
     def test_multilingual_chat_export_and_removal(self):
         with patch.object(tools, "cards", {}), patch.object(tools, "offline_db", self.db), \
@@ -127,7 +134,7 @@ class ChatLoopTests(unittest.TestCase):
         env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
                 patch.dict(os.environ, env, clear=True), \
-                patch("sys.argv", ["chat.py", "--no-menu", "--no-draft"]), \
+                patch("sys.argv", ["chat", "--no-menu", "--no-draft", "--no-log"]), \
                 patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=[*inputs, EOFError]), \
                 patch.object(app, "make_client", return_value=(anthropic, None, run_turn)), \
@@ -228,11 +235,6 @@ class ChatLoopTests(unittest.TestCase):
 
 class OpenRouterTests(unittest.TestCase):
 
-    def test_key_prefixes(self):
-        self.assertEqual(providers.guess_provider("sk-or-v1-abc"), "openrouter")
-        self.assertEqual(providers.guess_provider("sk-ant-abc"), "claude")
-        self.assertEqual(providers.guess_provider("sk-proj-abc"), "openai")
-
     def test_free_models_need_zero_price_and_tools(self):
         models = [
             {"id": "a:free", "pricing": {"prompt": "0", "completion": "0"},
@@ -241,8 +243,8 @@ class OpenRouterTests(unittest.TestCase):
              "supported_parameters": ["temperature"]},
             {"id": "paid", "pricing": {"prompt": "0.000001", "completion": "0.000002"},
              "supported_parameters": ["tools"]},
-            {"id": "odd-price", "pricing": {"prompt": "-1"}, "supported_parameters": ["tools"]},
-            {"id": "bad-price", "pricing": {"prompt": "n/a"}, "supported_parameters": ["tools"]},
+            {"id": "odd-price", "pricing": {"prompt": "-1", "completion": "0"}, "supported_parameters": ["tools"]},
+            {"id": "bad-price", "pricing": {"prompt": "n/a", "completion": "0"}, "supported_parameters": ["tools"]},
             {"id": "missing-fields"},
             {"id": "openrouter/free", "pricing": {"prompt": "0", "completion": "0"},
              "supported_parameters": ["tools"]},
@@ -311,7 +313,7 @@ class ChatUsabilityTests(OfflineDB, unittest.TestCase):
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
                 patch.object(tools, "offline_db", None), patch.object(tools, "last_lang", "en"), \
                 patch.dict(os.environ, env, clear=True), \
-                patch("sys.argv", ["chat.py", "--no-menu", "--no-draft"]), \
+                patch("sys.argv", ["chat", "--no-menu", "--no-draft", "--no-log"]), \
                 patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=[*inputs, EOFError]), \
                 patch.object(app, "make_client", return_value=(anthropic, None, run_turn)), \

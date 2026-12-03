@@ -12,7 +12,7 @@ except ImportError:
 import anthropic
 import openai
 
-from wikt2anki.chat import app, compaction, context_window, providers, tools, transcript
+from wikt2anki.chat import app, compaction, context_window, history, providers, tools, transcript
 
 
 def user(text):
@@ -84,15 +84,60 @@ class CompactionTests(unittest.TestCase):
         with patch("builtins.print"):
             self.assertTrue(budget.compact(messages))
 
-    def test_custom_trigger_and_overflow_recovery_when_disabled(self):
-        messages = [*earlier_turn(), user("Continue")]
-        budget = compaction.ContextBudget(None, "sys", [], window=1000)
-        budget.percent = 90
-        with patch.object(budget, "token_count", side_effect=[(899, "counted"), (900, "counted")]), \
-                patch("builtins.print"):
-            self.assertFalse(budget.compact(messages))
-            self.assertTrue(budget.compact(messages))
+    def test_every_configurable_threshold_triggers_at_first_whole_token(self):
+        for window in (1000, 4093, 65536):
+            for percent in range(1, 101):
+                with self.subTest(window=window, percent=percent):
+                    messages = [*earlier_turn(), user("Continue")]
+                    before = list(messages)
+                    budget = compaction.ContextBudget(None, "sys", [], window=window)
+                    budget.percent = percent
+                    trigger = (window * percent + 99) // 100
+                    budget.observe(messages[1], trigger - 1, 0)
+                    self.assertFalse(budget.compact(messages))
+                    self.assertEqual(messages, before)
+                    budget.observe(messages[1], trigger - 1, 1)
+                    with patch("builtins.print"):
+                        self.assertTrue(budget.compact(messages))
+                    self.assertEqual(messages[-1], before[-1])
 
+    def test_discarded_turn_usage_cannot_trigger_compaction_of_restored_history(self):
+        messages = [*earlier_turn(), user("Retry")]
+        budget = compaction.ContextBudget(None, "sys", [], window=1000)
+        discarded_reply = dict(messages[1])  # Same text as a live reply, from another request.
+        budget.observe(discarded_reply, 850, 20)
+        self.assertFalse(budget.compact(messages))
+
+    def test_auto_compacted_dialogue_is_still_readable_in_the_saved_log(self):
+        messages = [*earlier_turn(), user("Include conjugations")]
+        full_reply = messages[1]["content"]
+        budget = compaction.ContextBudget(None, "sys", [], window=1000)
+        budget.observe(messages[1], 800, 30)
+        with tempfile.TemporaryDirectory() as folder, patch("builtins.print"):
+            with transcript.session(folder, True, []):
+                for msg in messages:
+                    transcript.record(msg["role"], text=msg["content"])
+                path = transcript.current_path()
+                self.assertTrue(budget.compact(messages))
+            self.assertNotIn(full_reply, [m["content"] for m in messages])
+            excerpt, archive = history.load(path)
+            self.assertIn(full_reply, archive)
+            self.assertIn("Include conjugations", excerpt)
+
+    def test_local_window_becomes_available_after_the_first_model_reply(self):
+        client = Mock()
+        api = client.with_options.return_value
+        api.post.return_value = {}  # No prompt-count endpoint on this backend.
+        budget = compaction.ContextBudget(client, "sys", [], model="local-model", provider="local")
+        messages = earlier_turn()
+        with patch.object(context_window, "window_tokens", side_effect=[None, 1000]), patch("builtins.print"):
+            self.assertFalse(budget.compact(messages[:1]))
+            budget.observe(messages[1], 800, 30)
+            messages.append(user("Continue"))
+            self.assertTrue(budget.compact(messages))
+        self.assertEqual(messages[-1], user("Continue"))
+
+    def test_disabled_threshold_skips_counting_and_still_recovers_from_overflow(self):
         budget = compaction.ContextBudget(None, "sys", [], provider="local")
         budget.percent = None
         messages = [*earlier_turn(), user("Continue")]

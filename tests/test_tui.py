@@ -42,12 +42,13 @@ class MenuSequenceTests(unittest.TestCase):
                 result = tui.setup(db, PROVIDERS, list_models, sign_in_choices, **given)
         return result, asked, db
 
-    def test_cloud_provider_skips_model_and_sign_in(self):
-        (db, provider, model, sign_in), asked, path = self.run_setup(["offline", "claude"])
-        self.assertEqual((provider, model, sign_in), ("claude", None, None))
+    def test_cloud_provider_offers_models_from_the_authenticated_catalog(self):
+        (db, provider, model, sign_in), asked, path = self.run_setup(
+            ["offline", "claude", "claude-b"], models={"claude": ["claude-a", "claude-b"]})
+        self.assertEqual((provider, model, sign_in), ("claude", "claude-b", None))
         self.assertEqual(db, path)
-        self.assertEqual([m for m, _, _ in asked], ["Mode", "Provider"])
-        self.assertEqual([b for _, _, b in asked], [False, True])  # no ← on the first menu
+        self.assertEqual([m for m, _, _ in asked], ["Mode", "Provider", "Model"])
+        self.assertEqual([b for _, _, b in asked], [False, True, True])  # no ← on the first menu
 
     def test_back_returns_to_previous_menu_with_answer_highlighted(self):
         result, asked, _ = self.run_setup(

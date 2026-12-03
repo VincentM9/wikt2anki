@@ -390,8 +390,11 @@ class LocalServersAndWebTests(unittest.TestCase):
                                  text="search the web for chat\nquit\n")
         self.assertIn("ai> I have no web search tool.", output)
         sent = FakeModelServer.requests[-1]
-        self.assertNotIn("web_search", json.dumps(sent["tools"]))
-        self.assertNotIn("web_search", sent["messages"][0]["content"])
+        names = {tool["function"]["name"] for tool in sent["tools"]}
+        self.assertTrue({"lookup_words", "create_cards", "read_chat_log"} <= names)
+        for name in ("web_search", "read_web_page"):
+            self.assertNotIn(name, names)
+            self.assertNotIn(name, sent["messages"][0]["content"])
 
     @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
     def test_model_menu_has_a_section_per_server(self):

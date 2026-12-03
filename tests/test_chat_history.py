@@ -3,11 +3,12 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import openai
+from openai.types.chat import ChatCompletion
 
-from wikt2anki.chat import app, history, tools, transcript
+from wikt2anki.chat import app, history, providers, tools, transcript
 
 
 class ChatHistoryTests(unittest.TestCase):
@@ -22,12 +23,12 @@ class ChatHistoryTests(unittest.TestCase):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         return path
 
-    def chat(self, prompts, turn, logging=False):
+    def chat(self, prompts, turn, logging=False, client=None):
         with patch.object(app, "DATA_DIR", self.root), patch.object(tools, "cards", {}), \
                 patch.object(tools, "draft", None), patch.object(tools, "unsaved", False), \
                 patch("builtins.input", side_effect=[*prompts, "quit"]), patch("builtins.print") as out, \
                 transcript.session(self.root, logging, []):
-            app.chat(openai, None, turn, "openai", "test", [], "test prompt")
+            app.chat(openai, client, turn, "local", "test", [], "test prompt")
         return "\n".join(str(c.args[0]) for c in out.call_args_list if c.args)
 
     def test_history_is_local_and_selected_snapshot_is_paged(self):
@@ -38,28 +39,26 @@ class ChatHistoryTests(unittest.TestCase):
         with selected.open("ab") as f:
             f.write(b'{"event": "us')
         seen = []
+        pages = []
         def turn(client, model, messages, tool_list, system, budget):
-            text = messages[-1]["content"]
-            seen.append(text)
-            if len(seen) == 1:
-                self.assertEqual([t.name for t in tool_list], ["list_chat_logs", "read_chat_log"])
-                self.assertEqual(text, "hello")
-            else:
-                _, reader = tool_list
-                self.assertIn("Spanish sailing terms", text)
-                self.assertIn("Next up: navigation.", text)
-                self.assertNotIn("unrelated private topic", text)
-                self.assertIn("Current deck: 0 word(s)", text)
-                first = reader.call({})
-                self.assertIn("Next offset: 6000", first)
-                last = reader.call({"start": 6000})
-                self.assertIn("tail result", last)
-                self.assertIn("End of log", last)
+            seen.append(messages[-1]["content"])
+            if len(seen) == 2:
+                reader = next(t for t in tool_list if t.name == "read_chat_log")
+                pages.extend([reader.call({}), reader.call({"start": 6000})])
             messages.append({"role": "assistant", "content": "ok"})
         out = self.chat(["/history", "hello", "/continue chat-first.jsonl"], turn, logging=True)
         self.assertIn("chat-other.jsonl  unrelated private topic", out)
         self.assertEqual(out.count("  (no conversation)"), 0)
-        self.assertEqual(len(seen), 2)
+        opening, continued = seen
+        self.assertEqual(opening, "hello")
+        self.assertIn("Spanish sailing terms", continued)
+        self.assertIn("Next up: navigation.", continued)
+        self.assertNotIn("unrelated private topic", continued)
+        self.assertIn("Current deck: 0 word(s)", continued)
+        first, last = pages
+        self.assertIn("Next offset: 6000", first)
+        self.assertIn("tail result", last)
+        self.assertIn("End of log", last)
 
     def test_latest_skips_empty_sessions_and_retry_keeps_intent(self):
         self.log("chat-deck.jsonl", {"event": "user", "text": "Use 40 travel words"})
@@ -86,7 +85,7 @@ class ChatHistoryTests(unittest.TestCase):
         def turn(client, model, messages, tool_list, system, budget):
             calls.append((list(messages), budget.last_reply, budget.used_tokens, tool_list[-1].call({})))
             if len(calls) == 1:
-                tools.cards[("en", "apple")] = object()
+                tools.cards["apple", "en"] = tools.CardEntry([("Noun", "fruit", [])], "dictionary")
                 tools.recent_saves.append("private-export.apkg")
                 budget.observe(messages[-1], 8000, 50)
                 transcript.record("tool_result", content="private result")
@@ -100,7 +99,7 @@ class ChatHistoryTests(unittest.TestCase):
         self.assertIn("Previous private lesson", calls[0][3])
         messages, last_reply, used, reader = calls[1]
         self.assertEqual(len(messages), 1)
-        self.assertIn("apple", messages[0]["content"])
+        self.assertIn("apple (en)", messages[0]["content"])
         self.assertTrue(messages[0]["content"].endswith("A fresh request"))
         self.assertNotIn("private", messages[0]["content"])
         self.assertNotIn("interrupted", messages[0]["content"])
@@ -136,14 +135,31 @@ class ChatHistoryTests(unittest.TestCase):
         failed = self.log("chat-failed.jsonl", {"event": "user", "text": "Continue the work from chat log"},
                           {"event": "assistant", "text": "I cannot access earlier work."})
         os.utime(failed, (2000000000, 2000000000))
-        def turn(client, model, messages, tool_list, system, budget):
-            self.assertIn(work.name, messages[-1]["content"])
-            self.assertIn("Include every variant and tense", messages[-1]["content"])
-            catalog, reader = tool_list
-            self.assertIn(failed.name, catalog.call({}))
-            self.assertIn("Looked up viajé", reader.call({"start": 12000}))
-            self.assertIn("I cannot access", reader.call({"filename": failed.name}))
-        self.chat(["continue the work you were doing from the chat log"], turn)
+        client = Mock()
+        client.with_options.return_value.get.return_value = {}
+        send = client.chat.completions.create
+        calls = [
+            {"id": call_id, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+            for call_id, name, args in [("list", "list_chat_logs", {}),
+                                        ("work", "read_chat_log", {"start": 12000}),
+                                        ("failed", "read_chat_log", {"filename": failed.name})]]
+        send.side_effect = [
+            ChatCompletion(id="reply", model="test", object="chat.completion", created=0,
+                           choices=[{"index": 0, "finish_reason": reason, "message": message}])
+            for reason, message in [("tool_calls", {"role": "assistant", "tool_calls": calls}),
+                                    ("stop", {"role": "assistant", "content": "Continuing the verb deck."})]]
+        self.chat(["continue the work you were doing from the chat log"], providers.run_turn_openai,
+                  client=client)
+        initial, followup = send.call_args_list
+        self.assertEqual({t["function"]["name"] for t in initial.kwargs["tools"]},
+                         {"list_chat_logs", "read_chat_log"})
+        prompt = initial.kwargs["messages"][-1]["content"]
+        self.assertIn(work.name, prompt)
+        self.assertIn("Include every variant and tense", prompt)
+        results = {m["tool_call_id"]: m["content"] for m in followup.kwargs["messages"] if m["role"] == "tool"}
+        self.assertIn(failed.name, results["list"])
+        self.assertIn("Looked up viajé", results["work"])
+        self.assertIn("I cannot access", results["failed"])
 
     def test_tools_are_callable_on_first_turn_and_lazy_about_disclosure(self):
         self.log("chat-past.jsonl", {"event": "user", "text": "my private lesson"})
@@ -165,7 +181,9 @@ class ChatHistoryTests(unittest.TestCase):
         self.log("chat-old.jsonl", {"event": "user", "text": "ok"})
         if os.name != "nt":
             (self.root / "chat-logs" / "chat-link.jsonl").symlink_to(path)
-        out = self.chat(["/continue ../secret", "/continue chat-link.jsonl"], self.fail)
+        turn = Mock()
+        out = self.chat(["/continue ../secret", "/continue chat-link.jsonl"], turn)
+        turn.assert_not_called()
         self.assertIn("Unknown chat log", out)
         self.assertNotIn("private", out)
 

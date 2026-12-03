@@ -19,9 +19,9 @@ class FrequencyTests(unittest.TestCase):
         self.assertEqual(lines[2], "xqzz: 0.0 (not in the frequency list)")
 
     def test_common_words(self):
-        first = tools.common_words.call({"lang": "en", "count": 5})
+        first = frequency.common_words("en", count=5)
         self.assertTrue(first.startswith("Words 1-5 by frequency: the, "))
-        later = tools.common_words.call({"lang": "es", "count": 500, "start": 100})
+        later = frequency.common_words("es", count=500, start=100)
         self.assertIn("Words 101-300", later)  # at most 200 at a time
         self.assertFalse(any(c.isdigit() for c in later.split(": ", 1)[1]))
         self.assertRegex(frequency.common_words("en", 1, start=50000),

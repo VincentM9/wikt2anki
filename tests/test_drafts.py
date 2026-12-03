@@ -1,12 +1,16 @@
+import csv
+import os
 import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from wikt2anki.chat import app, commands, tools
 from wikt2anki.chat.drafts import Draft
+from wikt2anki.dictionary.wiktionary import strip_html
 
 
 class DraftTests(unittest.TestCase):
@@ -39,6 +43,30 @@ class DraftTests(unittest.TestCase):
             self.assertFalse(self.draft.restore(tools.draft.id)[3])
             commands.run_command("/remove banco")
             self.assertEqual(self.draft.restore(tools.draft.id)[0], {})
+
+    def test_large_custom_deck_survives_retried_batches_and_resume(self):
+        # Keep each requested inflection as a separate card even across a batch retry.
+        fronts = ["viajar", "viajé", "viajaste", "viajando"] + [f"Pregunta {i}" for i in range(2102)]
+        entries = [{"front": front, "back": f"Respuesta {i}"} for i, front in enumerate(fronts)]
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.folder)
+        with patch("builtins.print"):
+            for offset in range(0, len(entries), 50):
+                batch = {"entries": entries[offset:offset + 50], "lang": "es"}
+                tools.create_cards.call(batch)
+                tools.create_cards.call(batch)
+            tools.cards.clear()
+            restored, _, _, dirty = Draft(self.folder).restore(self.draft.id)
+            self.assertTrue(dirty)
+            tools.cards.update(restored)
+            tools.save_deck.call({"filename": "deck.tsv"})
+        self.assertEqual(list(restored), [(front, "es") for front in fronts])
+        with open("deck.tsv", encoding="utf-8", newline="") as exported:
+            next(exported)  # separator directive
+            next(exported)  # HTML directive
+            rows = list(csv.reader(exported, delimiter="\t"))
+        self.assertEqual([row[0] for row in rows], fronts)
+        self.assertEqual([strip_html(row[1]) for row in rows], [entry["back"] for entry in entries])
 
     def test_two_resumes_fork_and_invalid_drafts_remain_on_disk(self):
         entry = tools.CardEntry([("Noun", "cat", [])], "src")

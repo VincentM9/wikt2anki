@@ -12,7 +12,7 @@ from unittest.mock import MagicMock, Mock, patch
 import anthropic
 import openai
 
-from wikt2anki.chat import app, commands, local, models, providers, tools, transcript
+from wikt2anki.chat import app, commands, known, local, models, providers, tools, transcript
 from wikt2anki.paths import DEFAULT_DB
 
 try:  # the HTTP library the API clients are built on
@@ -147,7 +147,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_guess_provider(self):
         for key, provider in [("AIzaSy", "gemini"), ("AQ.abc", "gemini"), ("hello", None),
-                              ("sk-or-v1-x", "openrouter"), ("sk-ant-x", "claude")]:
+                              ("sk-or-v1-x", "openrouter"), ("sk-ant-x", "claude"), ("sk-proj-x", "openai")]:
             self.assertEqual(providers.guess_provider(key), provider)
 
     def test_check_key(self):
@@ -176,17 +176,6 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "internet connection"):
             providers.check_key(openai, client)
 
-    def test_check_local_model(self):
-        client = Mock(base_url=local.OLLAMA.url + "/")
-        client.models.list.return_value = [NS(id="qwen3.6:latest"), NS(id="gemma4:e4b")]
-        with patch("builtins.print") as printed:
-            local.check_local_model(client, "qwen3.6")  # ":latest" may be left out
-            local.check_local_model(client, "gemma4:e4b")
-            printed.assert_not_called()
-            local.check_local_model(client, "llama9")
-        self.assertIn("doesn't list 'llama9'", printed.call_args_list[0].args[0])
-        self.assertIn("ollama pull llama9", printed.call_args_list[1].args[0])
-
 
 class ModelCatalogTests(unittest.TestCase):
 
@@ -206,13 +195,15 @@ class ModelCatalogTests(unittest.TestCase):
         paid = {"id": "a", "supported_parameters": ["tools"],
                 "pricing": {"prompt": "0", "completion": "0", "request": "0.01"}}
         free = {**paid, "id": "b", "pricing": {"prompt": "0", "completion": "0"}}
+        catalog = [paid, free, {**free, "id": "no-tools", "supported_parameters": []},
+                   {**paid, "id": "responses-only", "endpoints": ["/api/v1/responses"]},
+                   {**free, "id": "image-only", "architecture": {"output_modalities": ["image"]}}]
         for tier, remaining, expected in [(False, None, [("a  (paid)", "a"), ("b  (free)", "b")]),
                                            (True, None, [("b  (free)", "b")]),
                                            (False, 0, [("b  (free)", "b")])]:
             client = Mock()
             client.get.side_effect = [{"data": {"is_free_tier": tier, "limit_remaining": remaining}},
-                                      {"data": [paid, free, {**free, "supported_parameters": []},
-                                                {**paid, "endpoints": ["/api/v1/responses"]}]}]
+                                      {"data": catalog}]
             self.assertEqual(models.cloud_model_choices(openai, client, "openrouter"), expected)
             self.assertEqual([c.args[0] for c in client.get.call_args_list], ["/key", "/models/user"])
 
@@ -239,6 +230,7 @@ class ModelCatalogTests(unittest.TestCase):
                                       (429, "FreeTier, limit: 0, model: x", True),
                                       (429, "FreeTier, limit: 20, model: x", False),
                                       (400, "function calling unsupported", True),
+                                      (400, "enable billing to use this model", True),
                                       (503, "try again", False)]:
             with self.subTest(code=code, message=message):
                 check.side_effect = api_error(openai, "APIStatusError", code, message)
@@ -279,6 +271,7 @@ class StartupTests(unittest.TestCase):
             patch.dict(os.environ, environ or {}, clear=True),
             patch("sys.argv", ["chat.py", "--no-draft", *argv]),
             patch.object(app.auth, "ENV_FILE", self.env_file),
+            patch.object(app, "DATA_DIR", Path(self.env_file).parent),
             patch("builtins.input", side_effect=[*inputs, EOFError]),
             patch("getpass.getpass", side_effect=[*keys, EOFError]),
             patch.object(app, "make_client", side_effect=make_client),
@@ -456,18 +449,6 @@ class StartupTests(unittest.TestCase):
                 self.assertRaisesRegex(SystemExit, "Couldn't reach the local model server"):
             self.start(["--base-url", "http://localhost:9/v1"])
 
-    def test_no_web_removes_the_web_tools(self):
-        sent = {}
-
-        def run_turn(client, model, messages, tool_list, system, budget):
-            sent.update(tools=[t.name for t in tool_list], system=system)
-
-        self.start(["--base-url", "http://localhost:9/v1", "--model", "m", "--no-web"],
-                   inputs=["hi"], run_turn=run_turn)
-        self.assertNotIn("web_search", sent["tools"])
-        self.assertIn("lookup_words", sent["tools"])
-        self.assertNotIn("web_search", sent["system"])
-
 
 class LocalStartupTests(unittest.TestCase):
     """app.py's local model choices: the menu's sections and finding a model without it."""
@@ -508,7 +489,7 @@ class LocalStartupTests(unittest.TestCase):
                     self.assertRaises(SystemExit):
                 app.main()
             open(db, "w").close()
-            with patch("sys.argv", [*argv, "--offline", db]), \
+            with patch("sys.argv", [*argv, "--offline", db]), patch.object(app, "DATA_DIR", folder), \
                     patch.object(tools, "offline_db", None), \
                     patch.object(app.auth, "load_env", return_value=[]), \
                     patch.object(app, "connect", return_value=(openai, Mock(), Mock(), "local")), \
@@ -529,7 +510,8 @@ class ChatErrorTests(unittest.TestCase):
         client = Mock(base_url="http://localhost:11434/v1/")
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
                 patch.dict(os.environ, env, clear=True), \
-                patch("sys.argv", ["chat.py", "--no-menu", "--provider", provider, "--model", "m"]), \
+                patch("sys.argv", ["chat", "--no-menu", "--no-log", "--no-draft",
+                                   "--provider", provider, "--model", "m"]), \
                 patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=["hello", "quit"]), \
                 patch.object(app, "make_client", return_value=(api, client, run_turn)), \
@@ -567,6 +549,9 @@ class DeckToolTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        data_dir = patch.object(known, "DATA_DIR", temp.name)
+        data_dir.start()
+        self.addCleanup(data_dir.stop)
         previous = os.getcwd()
         os.chdir(temp.name)
         self.addCleanup(os.chdir, previous)
