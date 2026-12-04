@@ -509,6 +509,7 @@ class ChatErrorTests(unittest.TestCase):
         api = anthropic if provider == "claude" else openai
         client = Mock(base_url="http://localhost:11434/v1/")
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
+                tempfile.TemporaryDirectory() as data_dir, patch.object(app, "DATA_DIR", data_dir), \
                 patch.dict(os.environ, env, clear=True), \
                 patch("sys.argv", ["chat", "--no-menu", "--no-log", "--no-draft",
                                    "--provider", provider, "--model", "m"]), \
