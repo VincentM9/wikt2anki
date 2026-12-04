@@ -41,8 +41,8 @@ def read_jina(url, timeout=30):
             "text": content.strip()}
 
 
-def read_exa(url, timeout=30):
-    text = exa_call("web_fetch_exa", {"urls": [url], "maxCharacters": 20000}, timeout)
+def read_exa(url, timeout=30, *, max_characters=20000):
+    text = exa_call("web_fetch_exa", {"urls": [url], "maxCharacters": max_characters}, timeout)
     results = parse_results(text)
     if results:
         page = results[0]
@@ -52,7 +52,7 @@ def read_exa(url, timeout=30):
     return {"title": None, "url": url, "text": text.strip()}
 
 
-def read_page(url, timeout=30):
+def read_page(url, timeout=30, *, max_characters=20000):
     """Read a public web page. Returns a dict with title, url and text (Markdown)."""
     try:
         url = public_url(url)
@@ -62,6 +62,6 @@ def read_page(url, timeout=30):
         return read_jina(url, timeout)
     except WebError as first:
         try:
-            return read_exa(url, timeout)
+            return read_exa(url, timeout, max_characters=max_characters)
         except WebError as second:
             raise WebError(second.kind, f"Jina Reader: {first}; Exa: {second}") from None

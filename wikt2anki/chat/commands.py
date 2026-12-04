@@ -2,20 +2,38 @@
 
 import os
 import re
+import sqlite3
+from dataclasses import replace
+from pathlib import Path
+
+import requests
 
 from ..paths import DEFAULT_DB
-from . import tools
+from . import tools, transcript
+from .known import vocabulary
 
 HELP = """Commands (these don't use the AI, so they're instant and free):
   /add WORDS      look up words and add them:  /add es: hola, gracias, buenos días
   /add FILE       add every word in a text file (one per line, # starts a comment)
   /remove WORDS   remove words:  /remove hola, gracias   (or /remove es: hola)
+  /mine es: FILE  choose vocabulary from a Spanish .srt subtitle file
+  /known [WORDS]  list or mark known words: /known es: casa, perro
+  /unlearn WORDS  remove from the known list: /unlearn es: casa
   /list           show the words in the deck
-  /save FILE      save the deck as .apkg (Anki package) or .tsv
+  /preview [WORD] show the card (add --reverse to preview definition → word)
+  /keep WORD N    choose meanings: /keep es: banco 2,3   or   /keep es: banco all
+  /cloze WORD     choose a sentence and text to hide in an extra .apkg card
+  /pronounce WORD add Spanish IPA and an available recording to the answer
+  /save FILE      save as .apkg or .tsv; /save --reverse FILE.apkg adds reverse cards
   /languages      show downloaded dictionary languages and whether they're up to date
   /download LANG  download a language for offline lookups:  /download es  /download Galician
   /update [LANG]  update all downloaded languages, or only some:  /update es fr
   /update app     update wikt2anki itself from GitHub
+  /history        list previous chats and their opening messages
+  /continue [LOG] continue the latest chat or a filename from /history
+  /log            show the path to this chat transcript
+  /autocompact    show the trigger or set it with a percentage, off, or default
+  /clear          erase this chat's context and saved history and keep the deck
   /help           show this help
   quit            exit
 Separate words with commas (or spaces, if there are no phrases). Start with a language
@@ -23,13 +41,15 @@ code and a colon, such as es: or fr:, to choose the language. Otherwise /add use
 language of the last lookup (currently {lang})."""
 
 
-def split_command_words(arg):
-    """'es: hola, buenos días' -> ("es", ["hola", "buenos días"]); no prefix -> (None, ...)."""
-    lang = None
+def split_language(arg):
     match = re.match(r"([a-z]{2,3}(?:-[a-z]+)?):\s*(.*)", arg.strip(), re.S)
-    if match:
-        lang, arg = match.groups()
-    if os.path.isfile(arg.strip()):
+    return match.groups() if match else (None, arg.strip())
+
+
+def split_command_words(arg, *, allow_file=True):
+    """Read words from a list or a file, with an optional language prefix."""
+    lang, arg = split_language(arg)
+    if allow_file and os.path.isfile(arg.strip()):
         with open(arg.strip(), encoding="utf-8") as f:
             words = [line.strip() for line in f if line.strip() and not line.startswith("#")]
     else:
@@ -60,19 +80,133 @@ def run_data_command(name, args):
     return False
 
 
+def find_card(target):
+    if not tools.cards:
+        print("The deck is empty.")
+        return None
+    if not target:
+        return next(reversed(tools.cards))
+    lang, word = split_language(target)
+    matches = [key for key in tools.cards if key[0] == word and (not lang or key[1] == lang)]
+    if len(matches) == 1:
+        return matches[0]
+    if matches:
+        print("Specify a language: " + " or ".join(f"{lang}: {word}" for word, lang in matches))
+    else:
+        print(f"No card for {target!r}. Use /list to see the deck.")
+    return None
+
+
+def keep_senses(arg):
+    choice = re.fullmatch(r"(.+?)\s+(all|[0-9]+(?:\s*,\s*[0-9]+)*)", arg.strip())
+    if not choice:
+        print("Usage: /keep [lang:] word 2,3  or  /keep [lang:] word all")
+        return False
+    target, selection = choice.groups()
+    key = find_card(target)
+    if key is None:
+        return False
+    entry = tools.cards[key]
+    numbers = tuple(range(1, len(entry.definitions) + 1))
+    selected = numbers
+    if selection != "all":
+        requested = {n.strip() for n in selection.split(",")}
+        selected = tuple(n for n in numbers if str(n) in requested)
+        if len(selected) != len(requested):
+            print(f"Choose meaning numbers from 1 to {len(numbers)}.")
+            return False
+    updated = replace(entry, selected=() if selected == numbers else selected)
+    word, lang = key
+    print(f"Keeping meanings {', '.join(map(str, selected))} for {word} ({lang}).")
+    if updated == entry:
+        return False
+    tools.cards[key] = updated
+    tools.unsaved = True
+    tools.checkpoint([key])
+    return True
+
+
+def preview_card(arg):
+    flag, _, target = arg.strip().partition(" ")
+    reverse = flag == "--reverse"
+    key = find_card(target.strip() if reverse else arg.strip())
+    if key is None:
+        return
+    entry = tools.cards[key]
+    word, lang = key
+    if reverse:
+        print("Front:")
+        for pos, gloss, _ in entry.included_definitions():
+            print(f"  ({pos}) {gloss}")
+        print(f"Back: {word} ({lang})")
+    else:
+        print(f"Front: {word} ({lang})\nBack:")
+    example_numbers = {text: n for n, text in enumerate(entry.examples(), 1)}
+    for n, (pos, gloss, examples) in enumerate(entry.definitions, 1):
+        if not entry.selected or n in entry.selected:
+            print(f"  {n}. ({pos}) {gloss}")
+            for example in examples:
+                print(f"     Example {example_numbers[example]}. “{example}”")
+    if entry.selected:
+        print("Excluded meanings:")
+        for n, (pos, gloss, _) in enumerate(entry.definitions, 1):
+            if n not in entry.selected:
+                print(f"  {n}. ({pos}) {gloss}")
+    if entry.context:
+        cue = entry.context
+        print(f"Subtitle (example {example_numbers[cue.text]}): {cue.text}\n  {cue.filename} · {cue.timestamp}")
+    for cloze in entry.clozes:
+        print(f"Cloze: {cloze.question()}")
+    if entry.pronunciation:
+        sound = entry.pronunciation
+        print(f"Pronunciation: {sound.ipa} {sound.region} {sound.recording}".strip())
+    print(f"Source: {entry.source}")
+
+
 def run_command(text):
     """Handle a /command typed by the user. Returns True if it changed the deck."""
     name, _, arg = text.partition(" ")
     if name == "/help":
         print(HELP.format(lang=tools.last_lang))
+    elif name == "/log":
+        print(transcript.location())
     elif name == "/list":
         print(tools.list_words.call({}))
+    elif name == "/preview":
+        preview_card(arg)
+    elif name == "/keep":
+        return keep_senses(arg)
+    elif name == "/cloze":
+        from .cloze import add_cloze
+        key = find_card(arg.strip())
+        return add_cloze(key) if key else False
+    elif name == "/pronounce":
+        return add_pronunciation(arg)
+    elif name in ("/known", "/unlearn"):
+        lang, words = split_command_words(arg, allow_file=False)
+        lang = lang or tools.last_lang
+        try:
+            known = vocabulary(lang, words, remove=name == "/unlearn")
+            summary = str(len(known)) if words else ", ".join(known.values()) or "none"
+            print(f"Known words ({lang}): {summary}")
+        except (sqlite3.Error, OSError) as e:
+            print(f"Couldn't access the known-word list: {e}")
+    elif name == "/mine":
+        from .subtitles import mine
+        lang, filename = split_language(arg)
+        return mine(lang or "es", filename)
     elif name == "/save":
-        if not arg.strip():
+        flag, _, rest = arg.strip().partition(" ")
+        reverse = flag == "--reverse"
+        filename = rest.strip() if reverse else arg.strip()
+        if not filename:
             print("Usage: /save filename.apkg or /save filename.tsv")
             return False
+        if reverse and not filename.endswith(".apkg"):
+            print("Reverse cards require an .apkg file.")
+            return False
         try:
-            print(tools.save_deck.call({"filename": arg.strip()}))
+            print(tools.save_deck.call({"filename": filename, "reverse": reverse}))
         except Exception as e:
             print(f"Save failed: {e}. Your deck is still in memory.")
     elif name in ("/languages", "/download", "/update"):
@@ -87,12 +221,49 @@ def run_command(text):
             print(tools.remove_words.call({"words": words, "lang": lang or ""}))
             return tools.cards != before
         try:
-            result = tools.lookup_words.call({"words": words, "lang": lang or tools.last_lang})
+            result = tools.lookup_words.call({"words": words, "lang": lang or tools.last_lang,
+                                              "include_known": True})
         except KeyboardInterrupt:
             print(f"\n(stopped, {len(tools.cards) - len(before)} word(s) added so far)")
             return tools.cards != before
         found = sum(1 for line in result.splitlines() if ": added." in line)
         print(f"Added {found} of {len(words)} word(s). Deck now has {len(tools.cards)} word(s).")
+        return tools.cards != before
     else:
         print(f"Unknown command {name}. Type /help for the list.")
     return False
+
+
+def add_pronunciation(arg):
+    from ..dictionary.pronunciation import resolve, variants
+    from .cloze import select
+    key = find_card(arg.strip())
+    if not key:
+        return False
+    if key[1] != "es":
+        print("Pronunciation is available for Spanish cards.")
+        return False
+    folder = Path(tools.DATA_DIR, "pronunciation")
+    try:
+        choices = variants(key[0], folder)
+        if not choices:
+            print("No Spanish pronunciation found.")
+            return False
+        labels = [" · ".join(filter(None, (c["ipa"], c["region"], c["audio"]))) for c in choices]
+        index = 0 if len(choices) == 1 else select(labels, "Choose a pronunciation: ")
+        if index is None:
+            return False
+        sound = resolve(choices[index], folder)
+    except (KeyboardInterrupt, EOFError):
+        return False
+    except (requests.RequestException, OSError, ValueError, KeyError, IndexError) as e:
+        print(f"Couldn't add pronunciation: {e}")
+        return False
+    if tools.cards[key].pronunciation == sound:
+        print("This pronunciation is already on the card.")
+        return False
+    tools.cards[key] = replace(tools.cards[key], pronunciation=sound)
+    tools.unsaved = True
+    tools.checkpoint([key])
+    print(f"Added pronunciation: {labels[index]}")
+    return True

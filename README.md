@@ -113,9 +113,12 @@ In a terminal, you choose everything with arrow-key menus. Use ↑/↓ and Enter
 
 1. **Mode:** look words up online on Wiktionary, or offline in your `data/wiktionary.db` (see [offline mode](#offline-mode)). Offline is greyed out until the database exists.
 2. **Provider:** Claude, OpenAI, Gemini, OpenRouter or **Local models**. The menu shows which providers already have a key set in the environment.
-3. **Model:** for OpenRouter and local models. Local models are grouped by the server they're on (see [Local models](#local-models-no-api-key)).
+3. **Sign in** with a saved key, paste one at the hidden prompt, or use browser login for OpenRouter.
+4. **Choose a model** from the provider’s catalog for that key. OpenRouter marks free and paid options. Local models are grouped by server.
 
-Then paste your API key if one is needed. It stays hidden while you paste it. The chat opens with the Anki logo and a summary of your choices.
+For Gemini, selecting a model sends one short test request with tools enabled. It uses project quota and may incur a charge on a paid project. If Google denies access or reports zero quota for that model, the menu removes it and lets you pick again. A temporary rate limit leaves the model available to retry. Google applies quotas per project and model. [Gemini rate limits](https://ai.google.dev/gemini-api/docs/rate-limits)
+
+The welcome screen shows the provider and model you selected. With menus off, chat uses the default in the table unless you pass `--model`. An explicit model ID skips the model menu and the Gemini test request.
 
 Options given on the command line skip their menu: `--offline` skips the mode menu, `--provider` the provider menu and `--model` the model menu. `--no-menu` turns the menus off and uses plain prompts, which also happens automatically when the input isn't a terminal (for example when it's piped). Without a provider menu, the script works out the provider from how the key starts:
 
@@ -158,13 +161,13 @@ python run.py chat --provider openai --model gpt-5-mini
 Without the menus:
 
 ```sh
-python run.py chat --login                                                   # browser login
-python run.py chat --provider openrouter                                     # openrouter/free
-python run.py chat --provider openrouter --model google/gemma-4-31b-it:free  # a specific free model
+python run.py chat --no-menu --login                      # browser login
+python run.py chat --no-menu --provider openrouter        # openrouter/free
+python run.py chat --no-menu --provider openrouter --model google/gemma-4-31b-it:free
 ```
 
-- **Model menu:** lists the free models that can use tools, which chat mode needs. The list is read from OpenRouter each time, so it's always current.
-- **`openrouter/free`** (the default) sends each request to one of the free models. It always works, but the model can change from one reply to the next. Picking one specific model gives more consistent results.
+- **Model menu:** shows tool-capable models from your account’s filtered catalog. Free-tier keys see free models. Paid keys with spending capacity can also choose paid models.
+- **`openrouter/free`** (the default) sends each request to one of the free models. The model can change from one reply to the next. Picking one specific model gives more consistent results.
 - **Limits:** free models have a per-minute and a daily request limit, and the limits are higher if you've ever bought credits. The welcome screen shows how many free requests you have left today. Popular free models are also often busy, so if you get rate-limited, wait a little or pick another model.
 - **Privacy:** some free models are only available if you allow providers to log or train on your prompts. If you get an error about your data policy, check [openrouter.ai/settings/privacy](https://openrouter.ai/settings/privacy).
 
@@ -262,10 +265,39 @@ Other things you can ask for:
 - **Words from a text:** paste a paragraph and ask for cards for the hard words in it.
 - **A topic or level:** for example, "30 GRE words about arguing".
 - **Changes to the list:** ask the AI to list what's in the deck so far, or to remove words.
+- **Custom flashcards** such as “Write and add five question-and-answer cards about when to use the Spanish subjunctive.” The model writes both sides and adds them directly, without a dictionary lookup. These cards are labeled “Custom card” and can be previewed with `/preview` and exported alongside vocabulary cards.
 
 The AI can only save `.apkg` or `.tsv` files, and only in the folder you ran the script from. Each message sent to the AI costs a small amount of API usage (or one of your free daily requests on OpenRouter). To leave, type `quit`. If you quit with unsaved changes, the script tells you.
 
+### Sharing a chat log
+
+Each new chat writes a timestamped `.jsonl` file in `data/chat-logs/` (or `chat-logs/` inside `WIKT2ANKI_DATA`). Type `/log` to see the exact path. To report an issue, attach that file and describe what you expected to happen. You can read it in a text editor first.
+
+Logging starts after sign-in and draft selection. The file includes the provider and model, your messages, AI replies, tool calls and results, command output, and errors. Each event is written as it happens, so you can share a partial log if chat stalls. Messages and tool results can contain personal text or filenames. The app masks configured provider keys. Use `python run.py chat --no-log` to turn logging off for a session.
+
+### Continuing a previous conversation
+
+Type `/continue` for a recap of the latest saved conversation, or ask “Continue our last chat and remind me which words we were working on.” To choose an older session, type `/history` and then `/continue` followed by its filename.
+
+“Continue the work you were doing from the chat log” brings the last substantive conversation into the current request. All models, including local ones, receive the `list_chat_logs` and `read_chat_log` tools from the first turn. A general history request lets the model look back through earlier sessions. Selecting a specific filename shares that conversation. If the model requests broader access, the interactive chat can ask you first.
+
+Selecting a log sends an excerpt of that conversation to the current model. During this chat the model can read more of the selected log, including tool results, in small pages. This works across providers and with `--no-log`. To bring back the actual cards too, start chat with `--resume` and select the corresponding log.
+
+Type `/clear` to start fresh in the same chat. It erases the current session’s saved transcript and clears the model’s conversation, including any attached log or compaction summary. New messages go into the same log file when logging is enabled. Your deck, drafts, and other sessions’ logs are kept.
+
+### Long conversations
+
+By default, chat shortens older history at **83% of the selected model’s context window**, including during tool calls. For a 65,536-token window, the default trigger is 54,395 tokens. Type `/autocompact` to see your setting, `/autocompact 90` to change it to 90%, or `/autocompact default` to restore 83%. You can choose any whole percentage from 1 to 100. The setting takes effect on the next model request and is saved for future chats under `WIKT2ANKI_DATA` (default `data/`). Use `/autocompact off` to compact only when the provider rejects an oversized request.
+
+Where a counting endpoint is available, the app checks the upcoming prompt with its system instructions and tools. Otherwise it checks the provider’s reported input and output token usage before the next request. It keeps your current message, recent exchanges, excerpts of earlier goals, and a note about the deck. Large tool results can be abbreviated. A terminal notice shows when compaction happens, and the full events stay in the chat log when logging is enabled.
+
+The app detects the configured window from model or server metadata, with published defaults for recognized OpenAI models. For a server that omits its window size, pass the token capacity explicitly, for example `python run.py chat --context-window 32768`. Until the capacity is known, chat relies on overflow recovery.
+
+Compaction runs locally on the messages sent to the model. The saved JSONL transcript retains the full recorded messages and tool results. If the provider still rejects the request for exceeding its context window, chat tries a shorter history. If the current message and required instructions alone are too large, chat asks you to split the message or use a larger model. You can still save the deck.
+
 ### Commands
+
+Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` to skip deck checkpoints. Use `/save` to export an Anki package or TSV.
 
 You can also change the deck yourself with commands. They don't use the AI, so they're instant, free, and keep working if your key stops working. Type `/help` to see them:
 
@@ -275,7 +307,13 @@ You can also change the deck yourself with commands. They don't use the AI, so t
 | `/add words.txt` | Add every word in a text file, one per line, like `deck -f`. This is the way to add hundreds of words: asking the AI for that many in one message works badly. |
 | `/remove gracias` | Remove words (`/remove es: hola` if the word is in the deck in more than one language). |
 | `/list` | Show the words in the deck. |
-| `/save words.apkg` | Save the deck as an Anki package, or as `.tsv`. |
+| `/preview es: banco` | Show the front, numbered meanings, examples and source. Use `/preview` alone for the last word added, or `/preview --reverse es: banco` to check the reverse question. |
+| `/keep es: banco 2` | Choose which meanings to export. Use `2,3` to keep several or `all` to restore them. The numbers stay the same after editing. |
+| `/mine es: episode.srt` | Choose words from Spanish or English subtitles (`es:` or `en:`). The exported card includes the original sentence, filename and timestamp. Enter cancels before lookup. |
+| `/known es: casa, perro` | Remember known words across decks. List them with `/known es:` or remove one with `/unlearn es: casa`. Suggestions and subtitle mining skip known words. Explicit `/add` still works. |
+| `/cloze fr: pomme` | Choose an example or subtitle sentence, enter the exact text to hide, and choose an occurrence if it repeats. Saving as `.apkg` adds a separate fill-in-the-blank note. |
+| `/pronounce es: casa` | Add Spanish IPA and an available recording. Choose a regional variant when offered. The first lookup uses Kaikki and Wikimedia Commons, then caches the result for offline reuse. The `.apkg` includes the recording and credits. |
+| `/save words.apkg` | Save the deck as an Anki package, or as `.tsv`. Use `/save --reverse words.apkg` to include definition → word cards. |
 | `/languages`, `/download es`, `/update` | Manage the languages for offline lookups (see [Offline mode](#offline-mode)). |
 | `/update app` | Update wikt2anki from GitHub. |
 
@@ -338,7 +376,9 @@ Offline cards are a little different from online ones:
 - **Capitalisation:** if a word isn't found as typed, the lookup tries other capitalisations, so `haus` finds `Haus`.
 - **Up to date:** the data is only as current as your download. `/languages` shows how old it is and whether kaikki.org has newer data.
 
-`data/wiktionary.db` and the downloaded files are large. `.gitignore` keeps them out of git. Older versions kept `wiktionary.db` in the project folder itself; it's moved into `data/` automatically the next time you run a command. To keep the data somewhere else, set the `WIKT2ANKI_DATA` environment variable to a folder.
+`data/wiktionary.db` and the downloaded files are large. `.gitignore` keeps them out of git. To keep the data somewhere else, set the `WIKT2ANKI_DATA` environment variable to a folder.
+
+Older versions kept `wiktionary.db` in the project folder. The first command that uses the new default database copies the committed data into it using SQLite. This requires disk space for a second copy. Commands that explicitly select the original file continue to use it. After migration, the two databases update independently.
 
 ## Output
 
@@ -404,7 +444,7 @@ wikt2anki/
 ## Limitations
 
 - **Definitions come only from English Wiktionary.** The script uses Wiktionary's REST definition API, which exists only on en.wiktionary.org. Other wikis respond with HTTP 501, so `--wiki fr` and similar values make every word fail.
-- **Reverse cards can give away the answer.** Usage examples usually contain the word itself. If you use `--reverse`, consider adding `--no-examples` as well.
+- **Reverse cards** show the selected definitions on the question side and reveal the word and its examples on the answer side. A dictionary gloss can itself mention the word. Use `/preview --reverse` to check it.
 - **Rate limits.** The script waits `--delay` seconds between requests. If Wiktionary still responds with "too many requests" (HTTP 429), the script waits for the time the server asks for, up to 60 seconds, and retries once. If you see repeated errors, increase `--delay`.
 - **Only the first definitions are used.** The script takes the first `--max-defs` definitions in page order, which can include entries such as "plural of …". To get more definitions, raise `-n`.
 

@@ -1,6 +1,7 @@
 """The chat: the AI tool loops, providers, key handling at startup, and chat-time errors."""
 
 import importlib
+import json
 import os
 import tempfile
 import unittest
@@ -11,7 +12,7 @@ from unittest.mock import MagicMock, Mock, patch
 import anthropic
 import openai
 
-from wikt2anki.chat import app, commands, local, providers, tools
+from wikt2anki.chat import app, commands, known, local, models, providers, tools, transcript
 from wikt2anki.paths import DEFAULT_DB
 
 try:  # the HTTP library the API clients are built on
@@ -45,7 +46,7 @@ class ToolLoopTests(unittest.TestCase):
                       for i, (name, args) in enumerate(calls)] or None
         message = NS(content=content, tool_calls=tool_calls)
         message.model_dump = lambda exclude_none: {"role": "assistant", "content": content}
-        return NS(choices=[NS(message=message)])
+        return NS(choices=[NS(message=message, finish_reason="tool_calls" if calls else "stop")])
 
     def test_openai_loop_runs_tools_and_reports_bad_calls(self):
         client = MagicMock()
@@ -67,25 +68,61 @@ class ToolLoopTests(unittest.TestCase):
         sent = client.chat.completions.create.call_args.kwargs
         self.assertEqual(sent["messages"][0], {"role": "system", "content": tools.SYSTEM})
         self.assertEqual({t["function"]["name"] for t in sent["tools"]},
-                         {"lookup_words", "remove_words", "list_words", "save_deck",
+                         {"lookup_words", "create_cards", "remove_words", "list_words", "save_deck",
                           "word_frequency", "common_words", "web_search", "read_web_page"})
 
     def test_claude_loop_mirrors_history_and_shows_refusals(self):
-        replies = [NS(content=[NS(type="text", text="Looking."), NS(type="tool_use", text="")],
+        call = NS(type="tool_use", id="call_1", name="list_words", input={})
+        replies = [NS(content=[NS(type="text", text="Looking."), call],
                       stop_reason="tool_use"),
                    NS(content=[], stop_reason="refusal")]
         runner = MagicMock()
         runner.__iter__.return_value = iter(replies)
-        runner.generate_tool_call_response.side_effect = [{"role": "user", "content": "result"},
-                                                          None]
+        response = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1",
+                                                "content": "the deck is empty"}]}
+        runner.generate_tool_call_response.side_effect = [response, None]
         client = MagicMock()
         client.beta.messages.tool_runner.return_value = runner
         messages = [{"role": "user", "content": "hi"}]
-        with patch("builtins.print") as printed:
-            providers.run_turn_claude(client, "claude-model", messages)
+        with tempfile.TemporaryDirectory() as folder, patch("builtins.print") as printed:
+            with transcript.session(folder, True, []):
+                providers.run_turn_claude(client, "claude-model", messages)
+            log, = Path(folder, "chat-logs").glob("*.jsonl")
+            rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([r["event"] for r in rows],
+                             ["model_reply", "assistant", "tool_call", "tool_result", "model_reply"])
+            self.assertEqual(rows[3]["id"], rows[2]["id"])
+            self.assertEqual(rows[4]["stop_reason"], "refusal")
         self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant"])
         printed.assert_any_call("\nai> Looking.")
         printed.assert_any_call("\nai> (declined to answer this request)")
+
+
+class TranscriptTests(unittest.TestCase):
+
+    def test_error_redaction_and_live_flush(self):
+        with tempfile.TemporaryDirectory() as folder, patch("builtins.print"):
+            with transcript.session(folder, True, ['fake-"secret']):
+                transcript.error(api_error(openai, "RateLimitError", 429, 'quota for fake-"secret'))
+                transcript.record("user", text="pasted sk-ant-1234567890abc")
+                path, = Path(folder, "chat-logs").glob("*.jsonl")
+                data = path.read_text(encoding="utf-8")
+                self.assertNotIn("secret", data)
+                self.assertNotIn("sk-ant-", data)
+                err, user = map(json.loads, data.splitlines())
+                self.assertEqual((err["kind"], err["status"]), ("RateLimitError", 429))
+                self.assertIn("quota for [REDACTED]", err["message"])
+                self.assertEqual(user["text"], "pasted [REDACTED]")
+                if os.name != "nt":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_unwritable_destination_keeps_chat_available(self):
+        with tempfile.TemporaryDirectory() as folder, patch("builtins.print") as printed:
+            Path(folder, "chat-logs").touch()
+            with transcript.session(folder, True, []):
+                self.assertIn("off", transcript.location())
+                transcript.record("user", text="hello")
+            self.assertIn("Couldn't create", printed.call_args.args[0])
 
 
 class ProviderTests(unittest.TestCase):
@@ -110,7 +147,7 @@ class ProviderTests(unittest.TestCase):
 
     def test_guess_provider(self):
         for key, provider in [("AIzaSy", "gemini"), ("AQ.abc", "gemini"), ("hello", None),
-                              ("sk-or-v1-x", "openrouter"), ("sk-ant-x", "claude")]:
+                              ("sk-or-v1-x", "openrouter"), ("sk-ant-x", "claude"), ("sk-proj-x", "openai")]:
             self.assertEqual(providers.guess_provider(key), provider)
 
     def test_check_key(self):
@@ -139,16 +176,76 @@ class ProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "internet connection"):
             providers.check_key(openai, client)
 
-    def test_check_local_model(self):
-        client = Mock(base_url=local.OLLAMA.url + "/")
-        client.models.list.return_value = [NS(id="qwen3.6:latest"), NS(id="gemma4:e4b")]
-        with patch("builtins.print") as printed:
-            local.check_local_model(client, "qwen3.6")  # ":latest" may be left out
-            local.check_local_model(client, "gemma4:e4b")
-            printed.assert_not_called()
-            local.check_local_model(client, "llama9")
-        self.assertIn("doesn't list 'llama9'", printed.call_args_list[0].args[0])
-        self.assertIn("ollama pull llama9", printed.call_args_list[1].args[0])
+
+class ModelCatalogTests(unittest.TestCase):
+
+    def test_openai_and_claude_use_authenticated_catalogs(self):
+        client = Mock()
+        ids = ["ft:gpt-4o:org:test", "gpt-5", "gpt-5-pro", "gpt-4o-realtime-preview",
+               "text-embedding-3-small", "o3"]
+        client.models.list.return_value = [NS(id=model) for model in ids]
+        choices = models.cloud_model_choices(openai, client, "openai")
+        self.assertEqual([value for _, value in choices], ["gpt-5", "ft:gpt-4o:org:test", "o3"])
+        client.models.list.return_value = [NS(id="a", lifecycle="retired"), NS(id="b")]
+        self.assertEqual(models.cloud_model_choices(anthropic, client, "claude"), [("b", "b")])
+        client.models.list.side_effect = connection_error(openai)
+        self.assertIn("Couldn't load", models.cloud_model_choices(openai, client, "openai"))
+
+    def test_openrouter_uses_account_filters_and_labels_prices(self):
+        paid = {"id": "a", "supported_parameters": ["tools"],
+                "pricing": {"prompt": "0", "completion": "0", "request": "0.01"}}
+        free = {**paid, "id": "b", "pricing": {"prompt": "0", "completion": "0"}}
+        catalog = [paid, free, {**free, "id": "no-tools", "supported_parameters": []},
+                   {**paid, "id": "responses-only", "endpoints": ["/api/v1/responses"]},
+                   {**free, "id": "image-only", "architecture": {"output_modalities": ["image"]}}]
+        for tier, remaining, expected in [(False, None, [("a  (paid)", "a"), ("b  (free)", "b")]),
+                                           (True, None, [("b  (free)", "b")]),
+                                           (False, 0, [("b  (free)", "b")])]:
+            client = Mock()
+            client.get.side_effect = [{"data": {"is_free_tier": tier, "limit_remaining": remaining}},
+                                      {"data": catalog}]
+            self.assertEqual(models.cloud_model_choices(openai, client, "openrouter"), expected)
+            self.assertEqual([c.args[0] for c in client.get.call_args_list], ["/key", "/models/user"])
+
+    def test_gemini_uses_key_on_each_page_and_requires_generation(self):
+        client = Mock(api_key="fake")
+        def entry(model, method):
+            return {"name": "models/" + model, "supportedGenerationMethods": [method]}
+        first = {"models": [entry("gemini-pro", "generateContent"),
+                            entry("embedding", "embedContent")], "nextPageToken": "next"}
+        last = {"models": [entry("gemini-flash", "generateContent"),
+                           entry("gemini-image", "generateContent")]}
+        with patch.object(models.requests, "get", side_effect=[
+                Mock(json=lambda: first), Mock(json=lambda: last)]) as get:
+            self.assertEqual(models.gemini_models(client), ["gemini-pro", "gemini-flash"])
+        self.assertEqual(get.call_args.kwargs["params"]["pageToken"], "next")
+        for call in get.call_args_list:
+            self.assertEqual(call.args[0], "https://generativelanguage.googleapis.com/v1beta/models")
+            self.assertEqual(call.kwargs["headers"], {"x-goog-api-key": "fake"})
+
+    def test_gemini_check_distinguishes_access_from_transient_errors(self):
+        client = Mock()
+        check = client.with_options.return_value.chat.completions.create
+        for code, message, denied in [(403, "permission denied", True), (404, "no model", True),
+                                      (429, "FreeTier, limit: 0, model: x", True),
+                                      (429, "FreeTier, limit: 20, model: x", False),
+                                      (400, "function calling unsupported", True),
+                                      (400, "enable billing to use this model", True),
+                                      (503, "try again", False)]:
+            with self.subTest(code=code, message=message):
+                check.side_effect = api_error(openai, "APIStatusError", code, message)
+                problem, exclude = models.check_gemini_model(openai, client, "x")
+                self.assertTrue(problem)
+                self.assertEqual(exclude, denied)
+        err = api_error(openai, "RateLimitError", 429)
+        err.body = {"error": {"details": [{"violations": [{"quotaValue": "0"}]}]}}
+        check.side_effect = err
+        self.assertTrue(models.check_gemini_model(openai, client, "x")[1])
+        check.side_effect = None
+        self.assertEqual(models.check_gemini_model(openai, client, "x"), (None, False))
+        self.assertEqual(check.call_args.kwargs["model"], "x")
+        self.assertEqual(check.call_args.kwargs["max_tokens"], 1)
+        self.assertTrue(check.call_args.kwargs["tools"])
 
 
 class StartupTests(unittest.TestCase):
@@ -172,8 +269,9 @@ class StartupTests(unittest.TestCase):
         patches = [
             patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False),
             patch.dict(os.environ, environ or {}, clear=True),
-            patch("sys.argv", ["chat.py", *argv]),
+            patch("sys.argv", ["chat.py", "--no-draft", *argv]),
             patch.object(app.auth, "ENV_FILE", self.env_file),
+            patch.object(app, "DATA_DIR", Path(self.env_file).parent),
             patch("builtins.input", side_effect=[*inputs, EOFError]),
             patch("getpass.getpass", side_effect=[*keys, EOFError]),
             patch.object(app, "make_client", side_effect=make_client),
@@ -281,20 +379,19 @@ class StartupTests(unittest.TestCase):
             found = [local.Found(local.OLLAMA, [("gemma4:e4b", True), ("qwen3.6:latest", False)]),
                      local.Found(lm_studio)]
             with patch.object(local, "discover", return_value=found):
-                seen["local"] = list_models("local")
+                seen["local"] = list_models("local", None)
             with patch.object(local, "discover", return_value=[local.Found(lm_studio)]):
-                seen["local down"] = list_models("local")
-            free = {"data": [{"id": "free:free", "pricing": {"prompt": "0", "completion": "0"},
-                              "supported_parameters": ["tools"]}]}
-            with patch.object(app.requests, "get", return_value=Mock(json=lambda: free)):
-                seen["openrouter"] = list_models("openrouter")
-            with patch.object(app.requests, "get", side_effect=app.requests.ConnectionError()):
-                seen["openrouter down"] = list_models("openrouter")
-            seen["claude"] = list_models("claude")
+                seen["local down"] = list_models("local", None)
             seen["sign in"] = sign_in_choices("openrouter")
             seen["sign in claude"] = sign_in_choices("claude")
+            seen["openrouter"] = list_models("openrouter", "browser")
             return None, "openrouter", "free:free", "browser"
 
+        self.client.get.side_effect = [
+            {"data": {"is_free_tier": True}},
+            {"data": [{"id": "free:free", "pricing": {"prompt": "0", "completion": "0"},
+                       "supported_parameters": ["tools"]}]},
+        ]
         self.start([], tty=True, setup=setup, login=["sk-or-from-browser"])
         ollama, studio = seen["local"]
         self.assertEqual(ollama.title, "Ollama  localhost:11434")
@@ -305,14 +402,31 @@ class StartupTests(unittest.TestCase):
         self.assertIn("open LM Studio", studio.hint)
         self.assertIn("No local model server is running", seen["local down"])
         self.assertIn("LM Studio (localhost:1234): open LM Studio", seen["local down"])
-        self.assertEqual(seen["openrouter"][0][1], "openrouter/free")
-        self.assertEqual(seen["openrouter"][1:], ["free:free"])
-        self.assertEqual(seen["openrouter down"], [])
-        self.assertEqual(seen["claude"], [])
+        self.assertEqual(seen["openrouter"], [("free:free  (free)", "free:free")])
         self.assertEqual([value for _, value in seen["sign in"]], ["browser", "paste"])
         self.assertEqual(seen["sign in claude"], [])
         # The "browser" choice from the menu started the login.
         self.assertEqual(self.used, [("openrouter", "sk-or-from-browser")])
+
+    def test_gemini_menu_rejects_zero_quota_before_chat(self):
+        from wikt2anki.chat import tui
+        options = []
+        def select(message, choices, default=None, back=False):
+            if message == "Mode":
+                return "online"
+            options.append([c.value for c in choices])
+            return options[-1][0]
+        check = self.client.with_options.return_value.chat.completions.create
+        check.side_effect = [api_error(openai, "RateLimitError", 429, "FreeTier, limit: 0"), Mock()]
+        turn = Mock()
+        with patch.object(models, "gemini_models", return_value=["gemini-a", "gemini-b"]), \
+                patch.object(tui, "_select", side_effect=select), patch.object(tui, "welcome") as welcome:
+            self.start(["--provider", "gemini"], tty=True, keys=["AIza-test"], inputs=["hello"],
+                       run_turn=turn)
+        self.assertEqual(options, [["gemini-a", "gemini-b"], ["gemini-b"]])
+        self.assertEqual(self.used, [("gemini", "AIza-test")])
+        self.assertEqual(turn.call_args.args[1], "gemini-b")
+        self.assertEqual(welcome.call_args.args[:2], ("gemini", "gemini-b"))
 
     def test_local_model_from_the_menu_sets_the_server(self):
         url = local.SERVERS[1].url
@@ -334,18 +448,6 @@ class StartupTests(unittest.TestCase):
         with patch.object(local, "list_models", side_effect=app.requests.ConnectionError()), \
                 self.assertRaisesRegex(SystemExit, "Couldn't reach the local model server"):
             self.start(["--base-url", "http://localhost:9/v1"])
-
-    def test_no_web_removes_the_web_tools(self):
-        sent = {}
-
-        def run_turn(client, model, messages, tool_list, system):
-            sent.update(tools=[t.name for t in tool_list], system=system)
-
-        self.start(["--base-url", "http://localhost:9/v1", "--model", "m", "--no-web"],
-                   inputs=["hi"], run_turn=run_turn)
-        self.assertNotIn("web_search", sent["tools"])
-        self.assertIn("lookup_words", sent["tools"])
-        self.assertNotIn("web_search", sent["system"])
 
 
 class LocalStartupTests(unittest.TestCase):
@@ -387,7 +489,7 @@ class LocalStartupTests(unittest.TestCase):
                     self.assertRaises(SystemExit):
                 app.main()
             open(db, "w").close()
-            with patch("sys.argv", [*argv, "--offline", db]), \
+            with patch("sys.argv", [*argv, "--offline", db]), patch.object(app, "DATA_DIR", folder), \
                     patch.object(tools, "offline_db", None), \
                     patch.object(app.auth, "load_env", return_value=[]), \
                     patch.object(app, "connect", return_value=(openai, Mock(), Mock(), "local")), \
@@ -400,15 +502,17 @@ class ChatErrorTests(unittest.TestCase):
     """Errors during a turn are explained, and the session continues."""
 
     def run_error(self, error, provider="openrouter"):
-        def run_turn(client, model, messages, tool_list, system):
+        def run_turn(client, model, messages, tool_list, system, budget):
             raise error
 
         env = {"OPENROUTER_API_KEY": "sk-or-x", "ANTHROPIC_API_KEY": "sk-ant-x"}
         api = anthropic if provider == "claude" else openai
         client = Mock(base_url="http://localhost:11434/v1/")
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
+                tempfile.TemporaryDirectory() as data_dir, patch.object(app, "DATA_DIR", data_dir), \
                 patch.dict(os.environ, env, clear=True), \
-                patch("sys.argv", ["chat.py", "--no-menu", "--provider", provider, "--model", "m"]), \
+                patch("sys.argv", ["chat", "--no-menu", "--no-log", "--no-draft",
+                                   "--provider", provider, "--model", "m"]), \
                 patch.object(app.auth, "ENV_FILE", os.devnull), \
                 patch("builtins.input", side_effect=["hello", "quit"]), \
                 patch.object(app, "make_client", return_value=(api, client, run_turn)), \
@@ -446,6 +550,9 @@ class DeckToolTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
+        data_dir = patch.object(known, "DATA_DIR", temp.name)
+        data_dir.start()
+        self.addCleanup(data_dir.stop)
         previous = os.getcwd()
         os.chdir(temp.name)
         self.addCleanup(os.chdir, previous)
@@ -457,7 +564,7 @@ class DeckToolTests(unittest.TestCase):
     def test_save_deck_rules(self):
         with patch("builtins.print"):
             self.assertIn("the deck is empty", tools.save_deck.call({"filename": "a.apkg"}))
-            tools.cards["hola", "es"] = ("<ol><li>hello</li></ol>", "src")
+            tools.cards["hola", "es"] = tools.CardEntry([("Interjection", "hello", [])], "src")
             self.assertIn("must end in .apkg or .tsv", tools.save_deck.call({"filename": "a.txt"}))
             # Paths are reduced to a file name, so nothing is written outside this folder.
             result = tools.save_deck.call({"filename": "../../escape.tsv"})
@@ -465,9 +572,31 @@ class DeckToolTests(unittest.TestCase):
         self.assertTrue(os.path.exists("escape.tsv"))
         self.assertFalse(tools.unsaved)
 
+    def test_custom_cards_keep_existing_cards_and_survive_dictionary_lookup(self):
+        dictionary = tools.CardEntry([("Interjection", "hello", [])], "dictionary")
+        tools.cards["hola", "es"] = dictionary
+        with patch.object(tools, "checkpoint") as checkpoint, patch("builtins.print"):
+            result = tools.create_cards.call({"lang": "ES", "entries": [
+                {"front": "hola", "back": "overwrite"},
+                {"front": " ", "back": "missing front"},
+                {"front": "x", "back": "A < B"},
+                {"front": "x", "back": "duplicate"},
+            ]})
+        self.assertIn("Added 1 custom card(s)", result)
+        self.assertIn("Card 2 needs", result)
+        self.assertEqual(result.count("already exists"), 2)
+        self.assertTrue(tools.unsaved)
+        self.assertIs(tools.cards["hola", "es"], dictionary)
+        self.assertEqual(tools.cards["x", "es"].back_html(), "<div>A &lt; B</div>")
+        checkpoint.assert_called_once_with([("x", "es")])
+        with patch.object(tools, "offline_db", None), patch.object(tools, "fetch_definitions") as lookup:
+            result = tools.lookup_words.call({"words": ["x"], "lang": "es", "include_known": True})
+        self.assertIn("Kept custom answer", result)
+        lookup.assert_not_called()
+
     def test_remove_words_messages(self):
-        tools.cards.update({("chat", "fr"): ("cat", ""), ("chat", "en"): ("talk", ""),
-                           ("hola", "es"): ("hi", "")})
+        for word, lang, gloss in [("chat", "fr", "cat"), ("chat", "en", "talk"), ("hola", "es", "hi")]:
+            tools.cards[word, lang] = tools.CardEntry([("Noun", gloss, [])], "")
         result = tools.remove_words.call({"words": ["chat", "hola", "nope"]})
         self.assertIn("Removed: hola", result)
         self.assertIn("Not in the deck: nope", result)

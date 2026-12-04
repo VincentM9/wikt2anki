@@ -59,9 +59,20 @@ class FakeModelServer(BaseHTTPRequestHandler):
             first_line = last["content"].splitlines()[0]
             message = {"role": "assistant", "content": f"The web says: {first_line}"}
             finish = "stop"
+        elif last["role"] == "tool" and last["content"].startswith("Added 2 custom"):
+            message = {"role": "assistant", "content": "Added two custom cards."}
+            finish = "stop"
         elif last["role"] == "tool":
             message = {"role": "assistant", "content": "Added chat to your deck."}
             finish = "stop"
+        elif "write custom cards" in last["content"] and "create_cards" in tool_names:
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_custom", "type": "function", "function": {
+                    "name": "create_cards", "arguments": json.dumps({"entries": [
+                        {"front": "What does x < 2 mean?", "back": "x is less than two.\nExample: x = 1."},
+                        {"front": "What does x > 2 mean?", "back": "x is greater than two."},
+                    ]})}}]}
+            finish = "tool_calls"
         elif "search the web" in last["content"]:
             if "web_search" not in tool_names:
                 message = {"role": "assistant", "content": "I have no web search tool."}
@@ -170,13 +181,72 @@ class EndToEndTests(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, *CHAT, "--no-menu", "--base-url", self.base_url, "--model",
              "fake-model", "--offline"],
-            input="add the French word chat\n/save deck.apkg\nquit\n", text=True,
+            input="add the French word chat\n/save deck.apkg\n/log\nquit\n", text=True,
             encoding="utf-8", capture_output=True, cwd=self.root, env=self.env, timeout=120)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
         self.assertIn("Using local (fake-model)", output)
         self.check_conversation_and_deck(output)
         self.assertEqual(FakeModelServer.requests[0]["model"], "fake-model")
+
+        log, = (self.root / "chat-logs").glob("*.jsonl")
+        self.assertIn(str(log), output)
+        rows = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(rows[0]["model"], "fake-model")
+        replies = [r for r in rows if r["event"] == "model_reply"]
+        self.assertEqual([r["stop_reason"] for r in replies], ["tool_calls", "stop"])
+        self.assertEqual(replies[-1]["input_tokens"], 1)
+        self.assertEqual([r["text"] for r in rows if r["event"] == "user"],
+                         ["add the French word chat", "/save deck.apkg", "/log", "quit"])
+        self.assertIn("lookup_words", [r["name"] for r in rows if r["event"] == "tool_call"])
+        self.assertIn("cat", next(r["content"] for r in rows if r["event"] == "tool_result"))
+        self.assertEqual(next(r["text"] for r in rows if r["event"] == "assistant"),
+                         "Added chat to your deck.")
+        self.assertTrue(any("saved 1 card" in r["text"] for r in rows if r["event"] == "command_output"))
+        self.assertEqual(rows[-1]["deck_words"], 1)
+
+    def test_logging_disabled(self):
+        result = subprocess.run([sys.executable, *CHAT, "--base-url", self.base_url, "--model",
+                                 "fake-model", "--no-log"], input="/log\nquit\n", text=True,
+                                capture_output=True, cwd=self.root, env=self.env, timeout=60, check=True)
+        self.assertIn("Chat logging is off", result.stdout)
+        self.assertFalse((self.root / "chat-logs").exists())
+
+    def test_model_creates_custom_cards_that_resume_and_export(self):
+        command = [sys.executable, *CHAT, "--no-menu", "--base-url", self.base_url, "--model",
+                   "fake-model", "--no-web"]
+        def chat(inputs, *args):
+            return subprocess.run([*command, *args], input=inputs, text=True, encoding="utf-8",
+                                  capture_output=True, cwd=self.root, env=self.env, timeout=60, check=True)
+
+        result = chat("write custom cards about inequalities\nquit\n")
+        self.assertIn("Added two custom cards.", result.stdout)
+        result = chat("/preview\n/save deck.apkg\n/save deck.tsv\nquit\n", "--resume")
+        self.assertIn("x is greater than two.", result.stdout)
+        self.assertIn("Source: Custom card", result.stdout)
+        self.assertIn("x is less than two.<br>Example: x = 1.",
+                      (self.root / "deck.tsv").read_text(encoding="utf-8"))
+        with zipfile.ZipFile(self.root / "deck.apkg") as package:
+            package.extract("collection.anki2", self.root)
+        with closing(sqlite3.connect(self.root / "collection.anki2")) as db:
+            fields = {row[0] for row in db.execute("SELECT flds FROM notes")}
+        self.assertEqual(len(fields), 2)
+        self.assertIn("What does x &lt; 2 mean?\x1f<div>x is less than two.<br>Example: x = 1.</div>"
+                      "\x1fCustom card", fields)
+
+    def test_resume_in_another_process_without_a_prompt(self):
+        command = [sys.executable, *CHAT, "--no-menu", "--base-url", self.base_url,
+                   "--model", "fake-model", "--offline"]
+        def chat(args, words):
+            return subprocess.run([*command, *args], input=words, text=True, encoding="utf-8",
+                                  capture_output=True, cwd=self.root, env=self.env, timeout=60, check=True)
+        first = chat([], "/add fr: chat\nquit\n")
+        self.assertIn("--resume ", first.stdout)
+        second = chat(["--resume"], "/preview fr: chat\n/save resumed.tsv\nquit\n")
+        self.assertIn("Resumed 1 word(s).", second.stdout)
+        self.assertNotIn("Resume last deck?", second.stdout)
+        self.assertIn("1. (Noun) cat", second.stdout)
+        self.assertIn("<li>cat</li>", (self.root / "resumed.tsv").read_text(encoding="utf-8"))
 
     def terminal(self, argv, env=None):
         """Start the chat in a pseudo-terminal, so its arrow-key menus are used. Returns
@@ -320,8 +390,11 @@ class LocalServersAndWebTests(unittest.TestCase):
                                  text="search the web for chat\nquit\n")
         self.assertIn("ai> I have no web search tool.", output)
         sent = FakeModelServer.requests[-1]
-        self.assertNotIn("web_search", json.dumps(sent["tools"]))
-        self.assertNotIn("web_search", sent["messages"][0]["content"])
+        names = {tool["function"]["name"] for tool in sent["tools"]}
+        self.assertTrue({"lookup_words", "create_cards", "read_chat_log"} <= names)
+        for name in ("web_search", "read_web_page"):
+            self.assertNotIn(name, names)
+            self.assertNotIn(name, sent["messages"][0]["content"])
 
     @unittest.skipIf(os.name == "nt", "needs a POSIX pseudo-terminal")
     def test_model_menu_has_a_section_per_server(self):

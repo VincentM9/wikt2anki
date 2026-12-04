@@ -12,7 +12,7 @@ Files come from https://kaikki.org/dictionary/ (one per language, or rawdata.htm
 import argparse
 import sys
 
-from ..paths import DEFAULT_DB
+from ..paths import DEFAULT_DB, prepare_default_db
 from . import offline
 
 
@@ -40,6 +40,11 @@ def main():
     for cmd in (s, d, u):
         cmd.add_argument("--db", default=DEFAULT_DB)
     args = p.parse_args()
+    if args.command == "update" and args.languages == ["app"]:
+        from .. import app_update
+        app_update.update_app()
+        return
+    prepare_default_db(args.db, getattr(args, "dump", None))
 
     if args.command in ("languages", "download", "update"):
         from . import downloads  # needs rich, which only these commands use
@@ -47,9 +52,6 @@ def main():
             downloads.show_languages(args.db)
         elif args.command == "download":
             downloads.download_languages(args.languages, args.db)
-        elif args.languages == ["app"]:
-            from .. import app_update
-            app_update.update_app()
         else:
             downloads.update_languages(args.languages, args.db)
         return
