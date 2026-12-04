@@ -1,6 +1,5 @@
 import csv
 import gzip
-import html
 import json
 import os
 import sqlite3
@@ -88,8 +87,9 @@ class DeckTests(OfflineDB, unittest.TestCase):
         with path.open(newline="", encoding="utf-8") as f:
             self.assertEqual(f.readline().strip(), "#separator:tab")
             self.assertEqual(f.readline().strip(), "#html:true")
-            self.assertEqual(list(csv.reader(f, delimiter="\t")),
-                             [[html.escape(front), answer, source] for front, answer, source, _ in rows])
+            exported = list(csv.reader(f, delimiter="\t"))
+        escaped = ["&lt;x&gt;", "say &quot;hello&quot;", "uno\tdos", "viajé"]
+        self.assertEqual(exported, [[front, answer, "source"] for front in escaped for answer in answers])
 
     def test_multilingual_chat_export_and_removal(self):
         with patch.object(tools, "cards", {}), patch.object(tools, "offline_db", self.db), \
@@ -133,6 +133,7 @@ class ChatLoopTests(unittest.TestCase):
 
         env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
+                tempfile.TemporaryDirectory() as data_dir, patch.object(app, "DATA_DIR", data_dir), \
                 patch.dict(os.environ, env, clear=True), \
                 patch("sys.argv", ["chat", "--no-menu", "--no-draft", "--no-log"]), \
                 patch.object(app.auth, "ENV_FILE", os.devnull), \
@@ -312,6 +313,7 @@ class ChatUsabilityTests(OfflineDB, unittest.TestCase):
         env = {"ANTHROPIC_API_KEY": "sk-ant-test"}
         with patch.object(tools, "cards", {}), patch.object(tools, "unsaved", False), \
                 patch.object(tools, "offline_db", None), patch.object(tools, "last_lang", "en"), \
+                patch.object(app, "DATA_DIR", self.root), \
                 patch.dict(os.environ, env, clear=True), \
                 patch("sys.argv", ["chat", "--no-menu", "--no-draft", "--no-log"]), \
                 patch.object(app.auth, "ENV_FILE", os.devnull), \

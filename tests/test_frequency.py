@@ -1,9 +1,10 @@
 """Word frequencies (wordfreq), and the chat tools that use them."""
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from wikt2anki.chat import tools
+from wikt2anki.chat import known, tools
 from wikt2anki.dictionary import frequency
 
 
@@ -26,6 +27,11 @@ class FrequencyTests(unittest.TestCase):
         self.assertFalse(any(c.isdigit() for c in later.split(": ", 1)[1]))
         self.assertRegex(frequency.common_words("en", 1, start=50000),
                          r"^Words 50001-50001 by frequency: \S+")
+
+    def test_common_words_tool_without_known_words_skips_nothing(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(known, "DATA_DIR", folder):
+            result = tools.common_words.call({"lang": "en", "count": 5})
+        self.assertTrue(result.startswith("Words 1-5 by frequency: the, "), result)
 
     def test_unsupported_language_and_missing_package(self):
         self.assertIn("No word-frequency list for 'xx'", frequency.common_words("xx"))
