@@ -26,7 +26,7 @@ class MenuSequenceTests(unittest.TestCase):
             asked.append((message, default, back))
             return answers.pop(0)
 
-        def list_models(provider):
+        def list_models(provider, sign_in):
             return (models or {}).get(provider, [])
 
         def sign_in_choices(provider):
@@ -42,12 +42,13 @@ class MenuSequenceTests(unittest.TestCase):
                 result = tui.setup(db, PROVIDERS, list_models, sign_in_choices, **given)
         return result, asked, db
 
-    def test_cloud_provider_skips_model_and_sign_in(self):
-        (db, provider, model, sign_in), asked, path = self.run_setup(["offline", "claude"])
-        self.assertEqual((provider, model, sign_in), ("claude", None, None))
+    def test_cloud_provider_offers_models_from_the_authenticated_catalog(self):
+        (db, provider, model, sign_in), asked, path = self.run_setup(
+            ["offline", "claude", "claude-b"], models={"claude": ["claude-a", "claude-b"]})
+        self.assertEqual((provider, model, sign_in), ("claude", "claude-b", None))
         self.assertEqual(db, path)
-        self.assertEqual([m for m, _, _ in asked], ["Mode", "Provider"])
-        self.assertEqual([b for _, _, b in asked], [False, True])  # no ← on the first menu
+        self.assertEqual([m for m, _, _ in asked], ["Mode", "Provider", "Model"])
+        self.assertEqual([b for _, _, b in asked], [False, True, True])  # no ← on the first menu
 
     def test_back_returns_to_previous_menu_with_answer_highlighted(self):
         result, asked, _ = self.run_setup(
@@ -62,11 +63,11 @@ class MenuSequenceTests(unittest.TestCase):
 
     def test_openrouter_sign_in_step(self):
         result, asked, _ = self.run_setup(
-            ["online", "openrouter", "free:free", tui.BACK, "openrouter/free", "browser"],
+            ["online", "openrouter", "paste", tui.BACK, "browser", "openrouter/free"],
             models={"openrouter": [("openrouter/free  any", "openrouter/free"), "free:free"]},
             sign_in=[("Log in", "browser"), ("Paste", "paste")])
         self.assertEqual(result, (None, "openrouter", "openrouter/free", "browser"))
-        self.assertEqual([m for m, _, _ in asked][-3:], ["Sign in", "Model", "Sign in"])
+        self.assertEqual([m for m, _, _ in asked][-3:], ["Model", "Sign in", "Model"])
 
     def test_unreachable_server_goes_back_to_provider(self):
         models = {"local": "Couldn't reach the local model server"}

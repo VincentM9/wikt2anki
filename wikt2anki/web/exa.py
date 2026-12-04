@@ -81,8 +81,10 @@ def search(query, limit=5, timeout=30):
     limit = max(1, min(int(limit), 10))
     text = exa_call("web_search_exa", {"query": query, "objective": query,
                                        "numResults": limit}, timeout)
+    if not text.strip() or text.strip().startswith("No search results found."):
+        return []
     results = parse_results(text)
-    if not results and text.strip():
+    if not results:
         # Don't report a reply we couldn't read as "no results".
         raise WebError("unavailable", "Exa's reply had no results in a recognizable format")
     return results[:limit]

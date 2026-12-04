@@ -8,8 +8,6 @@
 import importlib
 import sys
 
-from . import paths
-
 COMMANDS = {
     "chat": "wikt2anki.chat.app",
     "deck": "wikt2anki.deck",
@@ -25,7 +23,6 @@ def main(argv=None):
     if command not in COMMANDS:
         print(__doc__.strip(), file=sys.stderr)
         return 0 if command in (None, "-h", "--help", "help") else 2
-    paths.move_old_data()
     sys.argv = [f"run.py {command}", *argv[1:]]  # so --help shows how to run it
     importlib.import_module(COMMANDS[command]).main()
     return 0

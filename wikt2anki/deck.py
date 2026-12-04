@@ -18,7 +18,7 @@ import requests
 from .cards import format_back, write_apkg, write_tsv
 from .dictionary import offline
 from .dictionary.wiktionary import fetch_definitions
-from .paths import DEFAULT_DB
+from .paths import DEFAULT_DB, prepare_default_db
 
 
 def main():
@@ -42,6 +42,7 @@ def main():
                    help="look words up in the offline dictionary instead of online "
                         "(default DB: data/wiktionary.db)")
     args = p.parse_args()
+    prepare_default_db(args.offline, args.file)
     if args.offline and not os.path.exists(args.offline):
         p.error(f"{args.offline} not found. Download a language first: "
                 "python run.py dictionary download es")

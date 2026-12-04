@@ -84,6 +84,11 @@ class SearchTests(unittest.TestCase):
         with patch.object(exa, "fetch", return_value=exa_reply("")):
             self.assertEqual(web.search("nothing"), [])
 
+    def test_no_matches_are_reported_by_the_chat_tool(self):
+        reply = exa_reply("No search results found. Please try a different query.")
+        with patch.object(exa, "fetch", return_value=reply), patch("builtins.print"):
+            self.assertEqual(tools.web_search.call({"query": "nothing"}), "No results.")
+
 
 class ReadTests(unittest.TestCase):
 
@@ -135,6 +140,25 @@ class ReadTests(unittest.TestCase):
 
 
 class ExaPageTests(unittest.TestCase):
+
+    def test_chat_pages_through_the_exa_fallback(self):
+        url = "https://example.com/words"
+        body = "🦊" * tools.PAGE_CHARS + "\n" + "word " * 4000 + "the end"
+
+        def fetch_prefix(tool, arguments, timeout):
+            encoded = body.encode("utf-16-le")[:2 * arguments["maxCharacters"]]
+            prefix = encoded.decode("utf-16-le", errors="ignore").rstrip()
+            return f"Title: Words\nURL: {url}\nText:\n{prefix}"
+
+        with patch.object(reader, "fetch", side_effect=web.WebError("unavailable", "down")), \
+                patch.object(reader, "exa_call", side_effect=fetch_prefix), patch("builtins.print"):
+            for start in range(0, len(body), tools.PAGE_CHARS):
+                result = tools.read_web_page.call({"url": url, "start": start})
+                end = start + tools.PAGE_CHARS
+                expected = f"Words\n{url}\n\n" + body[start:end]
+                if end < len(body):
+                    expected += f"\n\n[Call again with start={end} for more.]"
+                self.assertEqual(result, expected)
 
     def test_exa_pages_without_headers_or_content(self):
         with patch.object(exa, "fetch", return_value=exa_reply("just some text")):

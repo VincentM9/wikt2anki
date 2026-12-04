@@ -1,9 +1,10 @@
 """Word frequencies (wordfreq), and the chat tools that use them."""
 
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from wikt2anki.chat import tools
+from wikt2anki.chat import known, tools
 from wikt2anki.dictionary import frequency
 
 
@@ -19,11 +20,18 @@ class FrequencyTests(unittest.TestCase):
         self.assertEqual(lines[2], "xqzz: 0.0 (not in the frequency list)")
 
     def test_common_words(self):
-        first = tools.common_words.call({"lang": "en", "count": 5})
+        first = frequency.common_words("en", count=5)
         self.assertTrue(first.startswith("Words 1-5 by frequency: the, "))
-        later = tools.common_words.call({"lang": "es", "count": 500, "start": 100})
+        later = frequency.common_words("es", count=500, start=100)
         self.assertIn("Words 101-300", later)  # at most 200 at a time
         self.assertFalse(any(c.isdigit() for c in later.split(": ", 1)[1]))
+        self.assertRegex(frequency.common_words("en", 1, start=50000),
+                         r"^Words 50001-50001 by frequency: \S+")
+
+    def test_common_words_tool_without_known_words_skips_nothing(self):
+        with tempfile.TemporaryDirectory() as folder, patch.object(known, "DATA_DIR", folder):
+            result = tools.common_words.call({"lang": "en", "count": 5})
+        self.assertTrue(result.startswith("Words 1-5 by frequency: the, "), result)
 
     def test_unsupported_language_and_missing_package(self):
         self.assertIn("No word-frequency list for 'xx'", frequency.common_words("xx"))
@@ -44,7 +52,9 @@ class FrequencyEdgeTests(unittest.TestCase):
             self.assertEqual(frequency.word_frequency(["猫"], "ja"),
                              "猫: unknown (ImportError: No module MeCab)")
         self.assertEqual(frequency.word_frequency([" ", ""], "en"), "No words given.")
-        with patch.object(wordfreq, "top_n_list", return_value=["the", "of", "2021"]):
+        with patch.object(wordfreq, "iter_wordlist", return_value=["the", "2021", "of"]):
+            self.assertEqual(frequency.common_words("en", 5, start=1),
+                             "Words 2-2 by frequency: of")
             self.assertEqual(frequency.common_words("en", 5, start=10),
                              "The 'en' list has only 2 words.")
 
