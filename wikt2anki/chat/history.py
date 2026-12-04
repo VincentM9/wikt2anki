@@ -47,7 +47,7 @@ def events(path):
 def is_navigation(text):
     text = text.lower()
     return (text in ("quit", "exit", "/log", "/history")
-            or text.partition(" ")[0] in ("/autocompact", "/clear"))
+            or text.partition(" ")[0] in ("/auto", "/autocompact", "/clear"))
 
 
 def first_prompt(path, *, work=False):

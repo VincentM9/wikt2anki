@@ -33,6 +33,7 @@ HELP = """Commands (these don't use the AI, so they're instant and free):
   /continue [LOG] continue the latest chat or a filename from /history
   /log            show the path to this chat transcript
   /autocompact    show the trigger or set it with a percentage, off, or default
+  /auto [on|off]  keep going on multi-step tasks without asking to continue (default: on)
   /clear          erase this chat's context and saved history and keep the deck
   /help           show this help
   quit            exit
@@ -171,7 +172,9 @@ def run_command(text):
     elif name == "/log":
         print(transcript.location())
     elif name == "/list":
-        print(tools.list_words.call({}))
+        print(tools.list_words.call({"limit": 0}))
+    elif name == "/auto":
+        configure_auto(arg)
     elif name == "/preview":
         preview_card(arg)
     elif name == "/keep":
@@ -227,11 +230,30 @@ def run_command(text):
             print(f"\n(stopped, {len(tools.cards) - len(before)} word(s) added so far)")
             return tools.cards != before
         found = sum(1 for line in result.splitlines() if ": added." in line)
+        if not found:
+            match = re.search(r"\bAdded (\d+) word\(s\)\.", result)
+            if match:
+                found = int(match.group(1))
         print(f"Added {found} of {len(words)} word(s). Deck now has {len(tools.cards)} word(s).")
         return tools.cards != before
     else:
         print(f"Unknown command {name}. Type /help for the list.")
     return False
+
+
+def configure_auto(arg):
+    from . import providers
+    value = arg.strip().lower()
+    if value in ("on", "true", "yes"):
+        providers.auto_continue = True
+    elif value in ("off", "false", "no"):
+        providers.auto_continue = False
+    elif value:
+        print("Usage: /auto [on|off]")
+        return
+    state = "on" if providers.auto_continue else "off"
+    print(f"Auto-continue is {state}."
+          + ("" if providers.auto_continue else " Use /auto on to resume automatic continuation."))
 
 
 def add_pronunciation(arg):

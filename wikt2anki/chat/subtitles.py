@@ -8,11 +8,10 @@ from pathlib import Path
 
 from ..cards import SubtitleCue
 from . import tools
-from .known import normalized, vocabulary
+from .known import WORD, normalized, vocabulary
 
 STAMP = r"\d{2,}:[0-5]\d:[0-5]\d[,\.]\d{3}"
 TIMING = re.compile(rf"({STAMP})\s*-->\s*({STAMP})(?:\s+.*)?")
-WORD = re.compile(r"[^\W\d_]+(?:['’\-][^\W\d_]+)*", re.UNICODE)
 PAGE_SIZE = 15
 
 

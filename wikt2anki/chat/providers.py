@@ -6,6 +6,7 @@ servers) uses the OpenAI Chat Completions format.
 
 import getpass
 import json
+import re
 import sys
 from contextlib import closing
 
@@ -27,6 +28,29 @@ PROVIDERS = {
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
+auto_continue = True
+MAX_AUTO_CONTINUES = 25
+CONTINUE_NUDGE = ("Continue working on the remaining parts of my request until everything is "
+                  "completely done. Do not ask for confirmation between steps.")
+_CONTINUE_PROMPT = re.compile(
+    r"(?:"
+    r"\b(?:want|would you like|shall|should)\s+(?:me\s+to\s+|i\s+)"
+    r"(?:continue|keep\s+going|proceed|go\s+ahead|add\s+(?:more|another|the\s+rest)|"
+    r"do\s+(?:more|another|the\s+(?:next|rest)))"
+    r"|\bdo\s+you\s+want\s+me\s+to\s+(?:continue|keep\s+going|proceed|go\s+ahead|add\s+more)"
+    r"|\b(?:say\s+the\s+word|let\s+me\s+know|tell\s+me)\b[^.?!\n]{0,40}"
+    r"(?:continue|keep\s+going|another\s+batch|next\s+batch|add\s+more)"
+    r"|\bif\s+you\s+want\b[^.?!\n]{0,40}\bi\s+can\s+(?:continue|keep\s+going|add\s+more)"
+    r"|\b(?:ready\s+for|move\s+on\s+to|on\s+to)\s+the\s+next\s+(?:batch|part|step)\??"
+    r")",
+    re.I,
+)
+
+
+def needs_continuation(text):
+    """True when the assistant paused to ask whether to continue an unfinished task."""
+    return bool(text and _CONTINUE_PROMPT.search(text))
+
 
 def run_turn_claude(client, model, messages, tool_list=None, system=None, budget=None):
     """Send the conversation to Claude and run tools until it replies. Appends to `messages`.
@@ -40,26 +64,44 @@ def run_turn_claude(client, model, messages, tool_list=None, system=None, budget
     tool_list, system = tool_list or tools.TOOLS, system or tools.SYSTEM
     budget = budget or ContextBudget(client, system, tool_list)
     budget.compact(messages)
+    nudges = 0
+    tools_this_round = False
     while True:
         runner = client.beta.messages.tool_runner(
             model=model, max_tokens=16000 if options else 4096, system=system,
             tools=tool_list, messages=messages, **options)
         with closing(runner):
             try:
-                if _claude_batch(runner, messages, budget):
-                    return
+                finished, ran_tools, stop_reason, last_text = _claude_batch(runner, messages, budget)
             except anthropic.APIStatusError as exc:
                 if not is_context_error(exc):
                     raise
                 budget.recover(messages, exc)
+                continue
+        tools_this_round = tools_this_round or ran_tools
+        if not finished:
+            continue
+        if (auto_continue and nudges < MAX_AUTO_CONTINUES and stop_reason != "refusal"
+                and (tools_this_round or nudges == 0) and needs_continuation(last_text)):
+            nudges += 1
+            tools_this_round = False
+            print("\n  (continuing automatically…)")
+            transcript.record("auto_continue", step=nudges, text=CONTINUE_NUDGE)
+            messages.append({"role": "user", "content": CONTINUE_NUDGE})
+            budget.compact(messages)
+            continue
+        return
 
 
 def _claude_batch(runner, messages, budget):
     """Use the SDK runner until the reply finishes or it needs a shorter history."""
+    ran_tools = False
+    stop_reason = None
+    last_text = ""
     for message in runner:
         if message.stop_reason == "model_context_window_exceeded":
             budget.recover(messages)
-            return False
+            return False, ran_tools, stop_reason, last_text
         budget.retries = 0
         # The runner keeps its own copy of the history, so mirror it for the next turn.
         messages.append({"role": "assistant", "content": message.content})
@@ -68,19 +110,24 @@ def _claude_batch(runner, messages, budget):
             input_tokens = sum(getattr(usage, field, 0) or 0 for field in
                                ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
             budget.observe(messages[-1], input_tokens, getattr(usage, "output_tokens", None))
-        transcript.record("model_reply", stop_reason=message.stop_reason,
+        stop_reason = message.stop_reason
+        transcript.record("model_reply", stop_reason=stop_reason,
                           input_tokens=getattr(usage, "input_tokens", None),
                           output_tokens=getattr(usage, "output_tokens", None))
+        texts = []
         for block in message.content:
             if block.type == "text" and block.text.strip():
                 transcript.record("assistant", text=block.text)
                 print(f"\nai> {block.text.strip()}")
+                texts.append(block.text)
             elif block.type == "tool_use":
                 transcript.record("tool_call", id=block.id, name=block.name, arguments=block.input)
-        if message.stop_reason == "refusal":
+        last_text = "\n".join(texts)
+        if stop_reason == "refusal":
             print("\nai> (declined to answer this request)")
         tool_response = runner.generate_tool_call_response()  # cached, so tools run once
         if tool_response is not None:
+            ran_tools = True
             messages.append(tool_response)
             for result in tool_response["content"]:
                 if isinstance(result, dict) and result.get("type") == "tool_result":
@@ -88,8 +135,8 @@ def _claude_batch(runner, messages, budget):
                                       content=result.get("content"), error=result.get("is_error", False),
                                       deck_words=len(tools.cards))
             if budget.compact(messages):
-                return False  # Restart from completed results; the old runner owns its own history.
-    return True
+                return False, ran_tools, stop_reason, last_text  # Restart from completed results; the old runner owns its own history.
+    return True, ran_tools, stop_reason, last_text
 
 
 def run_turn_openai(client, model, messages, tool_list=None, system=None, budget=None):
@@ -100,6 +147,8 @@ def run_turn_openai(client, model, messages, tool_list=None, system=None, budget
     system = system or tools.SYSTEM
     budget = budget or ContextBudget(client, system, tool_list)
     by_name = {t.name: t for t in tool_list}
+    nudges = 0
+    tools_this_round = False
     while True:
         budget.compact(messages)
         try:
@@ -118,14 +167,24 @@ def run_turn_openai(client, model, messages, tool_list=None, system=None, budget
         usage = getattr(resp, "usage", None)
         budget.observe(messages[-1], getattr(usage, "prompt_tokens", None),
                        getattr(usage, "completion_tokens", None))
-        transcript.record("model_reply", stop_reason=resp.choices[0].finish_reason,
+        finish_reason = resp.choices[0].finish_reason
+        transcript.record("model_reply", stop_reason=finish_reason,
                           input_tokens=getattr(usage, "prompt_tokens", None),
                           output_tokens=getattr(usage, "completion_tokens", None))
         if msg.content and msg.content.strip():
             transcript.record("assistant", text=msg.content)
             print(f"\nai> {msg.content.strip()}")
         if not msg.tool_calls:
+            if (auto_continue and nudges < MAX_AUTO_CONTINUES and finish_reason != "content_filter"
+                    and (tools_this_round or nudges == 0) and needs_continuation(msg.content)):
+                nudges += 1
+                tools_this_round = False
+                print("\n  (continuing automatically…)")
+                transcript.record("auto_continue", step=nudges, text=CONTINUE_NUDGE)
+                messages.append({"role": "user", "content": CONTINUE_NUDGE})
+                continue
             return
+        tools_this_round = True
         for call in msg.tool_calls:
             transcript.record("tool_call", id=call.id, name=call.function.name,
                               arguments=call.function.arguments)

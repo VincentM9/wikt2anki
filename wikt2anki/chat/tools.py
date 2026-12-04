@@ -23,7 +23,7 @@ from ..paths import DATA_DIR
 from ..cards import CUSTOM_CARD_SOURCE, CardEntry, write_apkg, write_tsv
 from ..dictionary import frequency, offline
 from ..dictionary.wiktionary import fetch_definitions
-from .known import normalized, vocabulary
+from .known import extract_words, normalized, vocabulary
 
 WEB_PARAGRAPH = """You can search the web with web_search and read a page with read_web_page, \
 for things the other tools can't answer (e.g. a word list from a textbook or a course, \
@@ -59,15 +59,23 @@ to the deck. Keep replies short and save the deck when the user asks you to.
 For how common words are, use word_frequency and common_words (word-frequency lists \
 for about 40 languages that work without internet), not your memory. common_words \
 includes inflected forms and function words; follow the learner's selection criteria and \
-skip words that don't suit flashcards.
+skip words that don't suit flashcards. For adding hundreds of common words directly, use \
+add_common_words. For extracting and adding vocabulary from pasted text or a fetched page, \
+use add_words_from_text.
 
 """ + WEB_PARAGRAPH + """\
+When a request takes multiple steps or batches, keep calling tools step by step until \
+the entire task is complete. Never stop partway through to ask "Do you want me to \
+continue?", "Should I add more?", or offer partial batches — finish all requested work \
+before replying to the user, unless you hit a hard blocker.
+
 Tool results are the source of truth. If a lookup fails or a note explains something, \
-tell the user the reason the tool gave; don't guess at other causes. Look words up in \
-batches of at most 50 per call. If the user wants hundreds of words, suggest they put \
-them in a text file, one per line, and add it with "/add filename.txt", which doesn't \
-use the AI. The user can also run /add, /remove, /list and /save themselves; a \
-[Deck status] note at the start of their message tells you about changes they made."""
+tell the user the reason the tool gave; don't guess at other causes. You can send up to \
+200 words per lookup_words call and chain multiple calls back-to-back until finished. \
+Only mention "/add filename.txt" if the user says they already have a local text file or \
+asks how to import one. The user can also run /add, /remove, /list and /save \
+themselves; a [Deck status] note at the start of their message tells you about changes \
+they made."""
 
 # Cards collected so far, in insertion order.
 cards: dict[tuple[str, str], CardEntry] = {}
@@ -94,8 +102,8 @@ def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3,
                  include_known: bool = False) -> str:
     """Look up words on English Wiktionary and add every word that is found to the deck.
 
-    Returns each word's first definition, or why it was not added. Send at most 50 words
-    per call.
+    Returns definitions or a compact summary for large batches. Send up to 200 words per
+    call, and chain multiple calls back-to-back when more remain.
 
     Args:
         words: Words or phrases to look up, in their dictionary form.
@@ -175,15 +183,21 @@ def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None
         if len(remaining) < len(words):
             lines.append(f"Skipped {len(words) - len(remaining)} known word(s).")
         words = remaining
+    summarize = len(words) > 30
+    added, kept, missing, errors = 0, 0, [], []
     for i, word in enumerate(words, 1):
         counter = f"[{i}/{len(words)}] " if len(words) > 1 else ""
         existing = cards.get((word, lang))
         if existing and existing.source == CUSTOM_CARD_SOURCE:
-            lines.append(f"{word}: already in deck. Kept custom answer.")
+            kept += 1
+            if not summarize:
+                lines.append(f"{word}: already in deck. Kept custom answer.")
             continue
         if existing and existing.selected:
-            lines.append(f"{word}: already in deck. Kept selected meanings. "
-                         f"{brief(existing.included_definitions())}")
+            kept += 1
+            if not summarize:
+                lines.append(f"{word}: already in deck. Kept selected meanings. "
+                             f"{brief(existing.included_definitions())}")
             continue
         try:
             if use_offline:
@@ -191,7 +205,9 @@ def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None
             else:
                 defs = fetch_definitions(word, lang, max_defs=max_defs, session=session)
         except requests.RequestException as e:
-            lines.append(f"{word}: error ({e})")
+            errors.append(f"{word} ({e})")
+            if not summarize:
+                lines.append(f"{word}: error ({e})")
             print(f"  {counter}{word}: error", file=sys.stderr)
             continue
         if defs:
@@ -202,14 +218,31 @@ def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None
             cards[word, lang] = entry
             unsaved = True
             checkpoint([(word, lang)])
-            lines.append(f"{word}: added. {brief(defs)}")
+            added += 1
+            if not summarize:
+                lines.append(f"{word}: added. {brief(defs)}")
             print(f"  {counter}{word}: {len(defs)} definition(s)")
         else:
-            lines.append(f"{word}: no '{lang}' entry found, not added")
+            missing.append(word)
+            if not summarize:
+                lines.append(f"{word}: no '{lang}' entry found, not added")
             print(f"  {counter}{word}: not found", file=sys.stderr)
         if not use_offline:
             time.sleep(0.5)  # be polite to Wiktionary
-    lines.append(f"Deck now has {len(cards)} word(s).")
+    if summarize:
+        summary = [f"Added {added} word(s)."]
+        if kept:
+            summary.append(f"Already in deck (kept): {kept}.")
+        if missing:
+            sample = ", ".join(missing[:15]) + ("…" if len(missing) > 15 else "")
+            summary.append(f"Not found ({len(missing)}): {sample}.")
+        if errors:
+            sample = "; ".join(errors[:5]) + ("…" if len(errors) > 5 else "")
+            summary.append(f"Errors ({len(errors)}): {sample}.")
+        summary.append(f"Deck now has {len(cards)} word(s).")
+        lines.append(" ".join(summary))
+    else:
+        lines.append(f"Deck now has {len(cards)} word(s).")
     return "\n".join(lines)
 
 
@@ -257,11 +290,27 @@ def remove_words(words: list[str], lang: str = "") -> str:
 
 
 @beta_tool
-def list_words() -> str:
-    """List the words currently in the deck, with their language codes."""
+def list_words(start: int = 0, limit: int = 100) -> str:
+    """List the words currently in the deck, with their language codes.
+
+    Large decks are returned in pages so the context stays small.
+
+    Args:
+        start: Zero-based index of the first word to show.
+        limit: Maximum number of words to return (default 100; 0 returns all).
+    """
     if not cards:
         return "The deck is empty."
-    return f"{len(cards)} word(s): " + ", ".join(f"{w} ({lang})" for w, lang in cards)
+    start = max(0, start)
+    if limit <= 0 or (start == 0 and len(cards) <= limit):
+        return f"{len(cards)} word(s): " + ", ".join(f"{w} ({lang})" for w, lang in cards)
+    page = list(islice(cards, start, start + limit))
+    if not page:
+        return f"No words at offset {start}. Deck has {len(cards)} word(s)."
+    end = start + len(page)
+    more = f" Call list_words(start={end}) for more." if end < len(cards) else ""
+    return (f"Words {start + 1}-{end} of {len(cards)}: "
+            + ", ".join(f"{w} ({lang})" for w, lang in page) + f".{more}")
 
 
 @beta_tool
@@ -345,6 +394,71 @@ def common_words(lang: str = "en", count: int = 50, start: int = 0) -> str:
                                   skip=(lambda word: normalized(word) in known) if known else None)
 
 
+@beta_tool
+def add_common_words(lang: str = "en", count: int = 50, start: int = 0,
+                     max_defs: int = 3, include_known: bool = False) -> str:
+    """Look up and add the most common words of a language directly to the deck.
+
+    Faster than calling common_words then lookup_words. Skips words already in the deck
+    and known words (unless include_known is True).
+
+    Args:
+        lang: Language code, e.g. en, fr, de, es, ja.
+        count: How many new words to add (1-500).
+        start: How many top words to skip before selecting, e.g. 500 for words 501+.
+        max_defs: Maximum number of definitions to keep per word (1-10).
+        include_known: Include words marked known only if the learner explicitly asks for them.
+    """
+    start = max(0, start)
+    known = set() if include_known else set(vocabulary(lang))
+    chosen, rank, problem = frequency.common_word_list(
+        lang, count, start,
+        skip=lambda word: (word, lang) in cards or normalized(word) in known,
+        max_count=500)
+    if problem:
+        return problem
+    if not chosen:
+        return f"No new words found starting at rank {start + 1} (checked {rank} entries)."
+    return collect_words(chosen, lang, max_defs, include_known=include_known)
+
+
+@beta_tool
+def add_words_from_text(text: str, lang: str = "en", max_words: int = 200,
+                        offset: int = 0, max_defs: int = 3,
+                        include_known: bool = False) -> str:
+    """Extract unique words from raw text and look them up into the deck in one step.
+
+    Useful for passages, word lists, or fetched pages without listing every word by hand.
+
+    Args:
+        text: Source text containing the words to extract and look up.
+        lang: Language code of the entries to use, e.g. en, fr, de, es, ja.
+        max_words: Maximum number of new words to look up in this call (1-500).
+        offset: Unique-word index to start from when paging through large texts.
+        max_defs: Maximum number of definitions to keep per word (1-10).
+        include_known: Include words marked known only if the learner explicitly asks for them.
+    """
+    unique = extract_words(text)
+    if not unique:
+        return "No words found in the provided text."
+    max_words = max(1, min(max_words, 500))
+    offset = max(0, offset)
+    known = set() if include_known else set(vocabulary(lang))
+    batch = []
+    pos = offset
+    while pos < len(unique) and len(batch) < max_words:
+        word = unique[pos]
+        pos += 1
+        if (word, lang) not in cards and normalized(word) not in known:
+            batch.append(word)
+    if not batch:
+        return f"No new words left in text (checked {len(unique)} unique words). Deck now has {len(cards)} word(s)."
+    result = collect_words(batch, lang, max_defs, include_known=include_known)
+    if pos < len(unique):
+        result += f"\n[More text remains: call add_words_from_text again with offset={pos} ({len(unique) - pos} unique words left).]"
+    return result
+
+
 PAGE_CHARS = 8000  # local models often have small context windows
 
 
@@ -398,6 +512,6 @@ def read_web_page(url: str, start: int = 0) -> str:
 
 
 DECK_TOOLS = [lookup_words, create_cards, remove_words, list_words, save_deck]
-WORD_TOOLS = [word_frequency, common_words]
+WORD_TOOLS = [word_frequency, common_words, add_common_words, add_words_from_text]
 WEB_TOOLS = [web_search, read_web_page]
 TOOLS = DECK_TOOLS + WORD_TOOLS + WEB_TOOLS

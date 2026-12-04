@@ -1,5 +1,6 @@
 """Language-specific known vocabulary shared by local chat sessions."""
 
+import re
 import sqlite3
 import unicodedata
 from contextlib import closing
@@ -7,9 +8,16 @@ from pathlib import Path
 
 from ..paths import DATA_DIR
 
+WORD = re.compile(r"[^\W\d_]+(?:['’\-][^\W\d_]+)*", re.UNICODE)
+
 
 def normalized(word):
     return unicodedata.normalize("NFC", word.strip().casefold())
+
+
+def extract_words(text):
+    """Return unique lowercase words from `text`, preserving first-seen order."""
+    return list(dict.fromkeys(WORD.findall(unicodedata.normalize("NFC", text).casefold())))
 
 
 def vocabulary(lang, words=(), *, remove=False):
