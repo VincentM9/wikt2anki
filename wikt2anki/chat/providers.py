@@ -287,7 +287,10 @@ def check_key(api, client):
         if client.api_key:
             detail = detail.replace(client.api_key, "[REDACTED]")
         problem = f"API check failed (HTTP {e.status_code}): {detail}"
-        if e.status_code in (401, 403):
+        if e.status_code in (401, 403) or (
+            e.status_code == 400
+            and any(term in detail.lower() for term in ("api key", "api_key", "apikey"))
+        ):
             return problem
         raise RuntimeError(problem) from None
     except api.APIConnectionError:

@@ -32,6 +32,36 @@ class ProviderSafetyTests(unittest.TestCase):
                     providers.check_key(openai, client)
                 self.assertNotIn(client.api_key, str(raised.exception))
 
+    def test_check_key_treats_api_key_400_and_401_as_rejections_only(self):
+        client = Mock(base_url="https://example.invalid", api_key="AIza-secret")
+        for code, message in (
+            (400, "API key not valid for AIza-secret"),
+            (400, "API_KEY_INVALID for AIza-secret"),
+            (400, "Invalid ApiKey: AIza-secret"),
+            (401, "Incorrect key AIza-secret"),
+        ):
+            with self.subTest(code=code, message=message):
+                client.models.list.side_effect = openai.APIStatusError(
+                    message, response=MagicMock(status_code=code), body=None)
+                problem = providers.check_key(openai, client)
+                self.assertIsInstance(problem, str)
+                self.assertIn(f"HTTP {code}", problem)
+                self.assertNotIn(client.api_key, problem)
+                self.assertIn("[REDACTED]", problem)
+
+        for code, message in (
+            (400, "bad request parameter AIza-secret"),
+            (429, "rate limit for api key AIza-secret"),
+            (500, "internal error with API key AIza-secret"),
+        ):
+            with self.subTest(code=code, message=message):
+                client.models.list.side_effect = openai.APIStatusError(
+                    message, response=MagicMock(status_code=code), body=None)
+                with self.assertRaisesRegex(RuntimeError, str(code)) as raised:
+                    providers.check_key(openai, client)
+                self.assertNotIn(client.api_key, str(raised.exception))
+                self.assertIn("[REDACTED]", str(raised.exception))
+
     def test_connection_failure_is_recoverable(self):
         self.client.models.list.side_effect = openai.APIConnectionError(request=MagicMock())
         with self.assertRaises(RuntimeError):

@@ -1,9 +1,11 @@
 import hashlib
+import io
 import json
 import os
 import sqlite3
 import tempfile
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -38,6 +40,94 @@ class DictionarySafetyTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.build(code)
                 self.assertEqual(offline.languages(self.db), ["es"])
+
+    def _write_dump(self, entries):
+        dump = self.root / "words.jsonl"
+        dump.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+        return str(dump)
+
+    def _raw_lang_codes(self):
+        with sqlite3.connect(self.db) as db:
+            return sorted((row[0] for row in db.execute("SELECT DISTINCT lang_code FROM entries")),
+                          key=str)
+
+    def test_invalid_codes_skipped_when_building_all_languages(self):
+        invalid_codes = (None, "", "  ", "bad code", 42, [])
+        entries = [
+            {"lang_code": "es", "word": "hola", "senses": [{"glosses": ["hello"]}]},
+            {"title": "redirect without word or senses"},
+            *({"lang_code": code, "word": "x", "senses": [{"glosses": ["bad"]}]}
+              for code in invalid_codes),
+            {"lang_code": "fr", "word": "salut", "senses": [{"glosses": ["hi"]}]},
+        ]
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            kept, _ = offline.build(self._write_dump(entries), self.db,
+                                    progress=lambda *args: None)
+        self.assertEqual(kept, 2)
+        self.assertEqual(offline.languages(self.db), ["es", "fr"])
+        self.assertEqual(self._raw_lang_codes(), ["es", "fr"])
+        lines = stderr.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn(f"Skipped {len(invalid_codes)} entries", lines[0])
+        self.assertIn("invalid language code", lines[0])
+
+    def test_invalid_codes_silently_skipped_with_lang_filter(self):
+        entries = [
+            {"lang_code": "bad code", "word": "x", "senses": [{"glosses": ["bad"]}]},
+            {"lang_code": "es", "word": "hola", "senses": [{"glosses": ["hello"]}]},
+            {"lang_code": "fr", "word": "salut", "senses": [{"glosses": ["hi"]}]},
+        ]
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            kept, _ = offline.build(self._write_dump(entries), self.db, langs=["es"],
+                                    progress=lambda *args: None)
+        self.assertEqual(kept, 1)
+        self.assertEqual(self._raw_lang_codes(), ["es"])
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_invalid_code_skip_counts_preserve_valid_entries(self):
+        cases = [
+            (1, ["bad code", "es"]),
+            (2, ["es", None, "fr", "bad!"]),
+            (5, ["", "  ", "es", 42, [], "x", "fr"]),
+        ]
+        for expected_skipped, codes in cases:
+            with self.subTest(expected_skipped=expected_skipped, codes=codes):
+                entries = [
+                    {"lang_code": code, "word": f"w{i}", "senses": [{"glosses": ["g"]}]}
+                    for i, code in enumerate(codes)
+                ]
+                expected_valid = sorted(c for c in codes if c in ("es", "fr"))
+                stderr = io.StringIO()
+                with redirect_stderr(stderr):
+                    kept, _ = offline.build(self._write_dump(entries), self.db,
+                                            progress=lambda *args: None)
+                self.assertEqual(kept, len(expected_valid))
+                self.assertEqual(self._raw_lang_codes(), expected_valid)
+                lines = stderr.getvalue().splitlines()
+                self.assertEqual(len(lines), 1)
+                self.assertIn(f"Skipped {expected_skipped} ", lines[0])
+                self.assertIn("invalid language code", lines[0])
+
+    def test_malformed_entries_still_raise_without_lang_filter(self):
+        self.build("es")
+        valid = {"lang_code": "fr", "word": "salut", "senses": [{"glosses": ["hi"]}]}
+        malformed_cases = [
+            ["not", "a", "dict"],
+            "not a dict",
+            42,
+            {"lang_code": "fr", "word": "a", "senses": "bad"},
+            {"lang_code": "fr", "word": "a", "senses": [None]},
+            {"lang_code": "fr", "word": 123, "senses": [{"glosses": ["one"]}]},
+            {"lang_code": "fr", "word": "a", "pos": 123, "senses": [{"glosses": ["one"]}]},
+        ]
+        for bad in malformed_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    offline.build(self._write_dump([valid, bad]), self.db,
+                                  progress=lambda *args: None)
+                self.assertEqual(self._raw_lang_codes(), ["es"])
 
     def test_cache_tracks_external_writes_and_replacement(self):
         self.build("es")

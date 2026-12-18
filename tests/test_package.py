@@ -1,6 +1,9 @@
 """The package's entry point (python -m wikt2anki) and moving data from older versions."""
 
+import errno
+import io
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -127,6 +130,100 @@ os._exit(0)
         (self.root / "wiktionary.db").write_text("old")
         paths.prepare_default_db(paths.DEFAULT_DB)
         self.assertEqual((self.root / "data" / "wiktionary.db").read_text(), "new")
+
+    def test_migrates_when_hard_links_are_unsupported(self):
+        with closing(sqlite3.connect(self.old_db)) as db, db:
+            db.execute("CREATE TABLE entries (word)")
+            db.execute("INSERT INTO entries VALUES ('cat')")
+        dump = self.root / "kaikki.org-dictionary-English.jsonl"
+        dump.write_text("dump content")
+        errors = [
+            PermissionError(errno.EPERM, "Operation not permitted"),
+            OSError(errno.EXDEV, "Invalid cross-device link"),
+        ]
+        if hasattr(errno, "ENOTSUP"):
+            errors.append(OSError(errno.ENOTSUP, "Operation not supported"))
+        for error in errors:
+            with self.subTest(error=error):
+                data_dir = Path(paths.DATA_DIR)
+                if data_dir.exists():
+                    shutil.rmtree(data_dir)
+                with patch.object(paths.os, "link", side_effect=error), patch("sys.stderr"):
+                    paths.prepare_default_db(paths.DEFAULT_DB)
+                with closing(sqlite3.connect(paths.DEFAULT_DB)) as db:
+                    self.assertEqual(db.execute("SELECT word FROM entries").fetchall(), [("cat",)])
+                self.assertEqual((data_dir / dump.name).read_text(), "dump content")
+
+    def test_never_overwrites_existing_destination_on_concurrent_publish(self):
+        with closing(sqlite3.connect(self.old_db)) as db, db:
+            db.execute("CREATE TABLE entries (word)")
+            db.execute("INSERT INTO entries VALUES ('old')")
+        dump = self.root / "kaikki.org-dictionary-English.jsonl"
+        dump.write_text("new dump")
+
+        for error in (FileExistsError("exists"), PermissionError("no hard links")):
+            with self.subTest(case="db", error=error):
+                data_dir = Path(paths.DATA_DIR)
+                if data_dir.exists():
+                    shutil.rmtree(data_dir)
+
+                def race_db(src, dst, err=error):
+                    Path(dst).write_text("existing db")
+                    raise err
+
+                stderr = io.StringIO()
+                with patch.object(paths.os, "link", side_effect=race_db), \
+                        patch("sys.stderr", stderr):
+                    paths.prepare_default_db(paths.DEFAULT_DB)
+                self.assertEqual(Path(paths.DEFAULT_DB).read_text(), "existing db")
+                self.assertEqual(stderr.getvalue(), "")
+
+            with self.subTest(case="dump", error=error):
+                data_dir = Path(paths.DATA_DIR)
+                if data_dir.exists():
+                    shutil.rmtree(data_dir)
+
+                def race_dump(src, dst, err=error):
+                    if Path(dst).name == dump.name:
+                        Path(dst).write_text("existing dump")
+                        raise err
+                    return real_link(src, dst)
+
+                real_link = os.link
+                stderr = io.StringIO()
+                with patch.object(paths.os, "link", side_effect=race_dump), \
+                        patch("sys.stderr", stderr):
+                    paths.prepare_default_db(paths.DEFAULT_DB)
+                self.assertEqual((data_dir / dump.name).read_text(), "existing dump")
+                self.assertNotIn("Couldn't copy", stderr.getvalue())
+
+    def test_fallback_removes_partial_dump_and_continues_on_copy_error(self):
+        with closing(sqlite3.connect(self.old_db)) as db, db:
+            db.execute("CREATE TABLE entries (word)")
+            db.execute("INSERT INTO entries VALUES ('cat')")
+        bad_dump = self.root / "kaikki.org-dictionary-Bad.jsonl"
+        bad_dump.write_text("bad content")
+        good_dump = self.root / "kaikki.org-dictionary-Good.jsonl"
+        good_dump.write_text("good content")
+        real_copyfileobj = shutil.copyfileobj
+
+        def flaky_copy(src, dst, *args, **kwargs):
+            if Path(src.name).name == bad_dump.name:
+                dst.write(b"partial")
+                raise OSError("disk full")
+            return real_copyfileobj(src, dst, *args, **kwargs)
+
+        stderr = io.StringIO()
+        with patch.object(paths.os, "link", side_effect=PermissionError("no hard links")), \
+                patch.object(paths.shutil, "copyfileobj", side_effect=flaky_copy), \
+                patch("sys.stderr", stderr):
+            paths.prepare_default_db(paths.DEFAULT_DB)
+        data_dir = Path(paths.DATA_DIR)
+        with closing(sqlite3.connect(paths.DEFAULT_DB)) as db:
+            self.assertEqual(db.execute("SELECT word FROM entries").fetchall(), [("cat",)])
+        self.assertFalse((data_dir / bad_dump.name).exists())
+        self.assertEqual((data_dir / good_dump.name).read_text(), "good content")
+        self.assertIn("Couldn't copy", stderr.getvalue())
 
 
 if __name__ == "__main__":

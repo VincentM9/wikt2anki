@@ -10,6 +10,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 from contextlib import closing
 
@@ -100,7 +101,7 @@ def _build(db, dump_path, langs, progress=None):
         io.TextIOWrapper(raw, encoding="utf-8")
     total = os.path.getsize(dump_path)
     start = last = time.time()
-    lines = kept = 0
+    lines = kept = skipped_lang = 0
     rows = []
     included = set()
     with raw, f:
@@ -118,9 +119,9 @@ def _build(db, dump_path, langs, progress=None):
             if "word" not in d or "senses" not in d:
                 continue  # redirects and other non-entry pages
             if not valid_code(d.get("lang_code")):
-                if langs:
-                    continue
-                raise ValueError(f"Invalid lang_code on line {lines}")
+                if langs is None:
+                    skipped_lang += 1
+                continue
             if langs and d["lang_code"] not in langs:
                 continue
             try:
@@ -150,6 +151,10 @@ def _build(db, dump_path, langs, progress=None):
               "Indexing...", flush=True)
     db.execute("CREATE INDEX by_word ON entries (lang_code, word)")
     db.execute("CREATE INDEX by_word_lower ON entries (lang_code, word_lower)")
+    if skipped_lang:
+        noun = "entry" if skipped_lang == 1 else "entries"
+        print(f"Skipped {skipped_lang:,} {noun} with an invalid language code.",
+              file=sys.stderr)
     counts = db.execute("SELECT lang_code, COUNT(*) FROM entries GROUP BY lang_code "
                         "ORDER BY COUNT(*) DESC LIMIT 10").fetchall()
     return kept, counts
