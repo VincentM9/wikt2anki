@@ -97,7 +97,13 @@ class DraftTests(unittest.TestCase):
 
     def test_interrupt_resume_edit_export_and_remove(self):
         defs = [("Noun", "bank", []), ("Noun", "bench", ["a bench"])]
-        with patch.object(tools, "fetch_definitions", side_effect=[defs, KeyboardInterrupt]), \
+
+        def lookup(word, *args, **kwargs):
+            if word == "cama":
+                raise KeyboardInterrupt
+            return defs
+
+        with patch.object(tools, "fetch_definitions", side_effect=lookup), \
                 patch("time.sleep"), patch("builtins.print"):
             commands.run_command("/add es: banco, cama")
             commands.run_command("/keep banco 2")

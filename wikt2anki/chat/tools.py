@@ -9,8 +9,8 @@ import os
 import re
 import sqlite3
 import sys
-import time
 from collections import deque
+from contextlib import closing, nullcontext
 from dataclasses import replace
 from itertools import islice
 from urllib.parse import quote
@@ -22,7 +22,7 @@ from .. import web
 from ..paths import DATA_DIR
 from ..cards import CUSTOM_CARD_SOURCE, CardEntry, write_apkg, write_tsv
 from ..dictionary import frequency, offline
-from ..dictionary.wiktionary import fetch_definitions
+from ..dictionary.wiktionary import fetch_definitions, fetch_many
 from ..wordlist import unique_words
 from .known import extract_words, normalized, vocabulary
 
@@ -84,7 +84,6 @@ unsaved = False  # cards changed since the last save
 last_export = None  # complete deck at the last export, for undo/redo
 recent_saves = deque(maxlen=3)  # completed exports not yet acknowledged by a successful turn
 last_lang = "en"  # language of the most recent lookup, the default for /add
-session = requests.Session()
 offline_db = None  # set by --offline: look words up locally instead
 draft = None
 
@@ -176,6 +175,10 @@ def add_custom_cards(entries, lang):
     return "\n".join([result, *notes])
 
 
+def _is_kept(existing):
+    return bool(existing and (existing.source == CUSTOM_CARD_SOURCE or existing.selected))
+
+
 def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None):
     """Save online results immediately and fast local lookups in groups of 100."""
     global unsaved, last_lang
@@ -200,62 +203,66 @@ def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None
     summarize = len(words) > 30
     added, updated, kept, missing, errors = 0, 0, 0, [], []
     pending = []
-    requested = False
+    to_fetch = [word for word in words if not _is_kept(cards.get((word, lang)))]
+    results = (None if use_offline or not to_fetch else
+               fetch_many(to_fetch,
+                          lambda w, sess: fetch_definitions(w, lang, max_defs=max_defs, session=sess)))
     try:
-        for i, word in enumerate(words, 1):
-            counter = f"[{i}/{len(words)}] " if len(words) > 1 else ""
-            key = word, lang
-            existing = cards.get(key)
-            if existing and (existing.source == CUSTOM_CARD_SOURCE or existing.selected):
-                kept += 1
-                if not summarize:
-                    reason = ("custom answer." if existing.source == CUSTOM_CARD_SOURCE else
-                              f"selected meanings. {brief(existing.included_definitions())}")
-                    lines.append(f"{word}: already in deck. Kept {reason}")
-                continue
-            try:
+        with closing(results) if results is not None else nullcontext():
+            for i, word in enumerate(words, 1):
+                counter = f"[{i}/{len(words)}] " if len(words) > 1 else ""
+                key = word, lang
+                existing = cards.get(key)
+                if _is_kept(existing):
+                    kept += 1
+                    if not summarize:
+                        reason = ("custom answer." if existing.source == CUSTOM_CARD_SOURCE else
+                                  f"selected meanings. {brief(existing.included_definitions())}")
+                        lines.append(f"{word}: already in deck. Kept {reason}")
+                    continue
+                error = None
                 if use_offline:
-                    defs = offline.fetch_definitions(word, lang, max_defs, db_path=offline_db)
+                    try:
+                        defs = offline.fetch_definitions(word, lang, max_defs, db_path=offline_db)
+                    except requests.RequestException as e:
+                        defs, error = None, e
                 else:
-                    if requested:
-                        time.sleep(0.5)
-                    requested = True
-                    defs = fetch_definitions(word, lang, max_defs=max_defs, session=session)
-            except requests.RequestException as e:
-                errors.append(f"{word} ({e})")
-                if not summarize:
-                    lines.append(f"{word}: error ({e})")
-                print(f"  {counter}{word}: error ({e})", file=sys.stderr)
-                continue
-            if not defs:
-                missing.append(word)
-                if not summarize:
-                    lines.append(f"{word}: no '{lang}' entry found, not added")
-                print(f"  {counter}{word}: not found", file=sys.stderr)
-                continue
-            source = f"https://en.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
-            entry = replace(existing, definitions=defs, source=source) if existing else CardEntry(defs, source)
-            if contexts and word in contexts:
-                entry = replace(entry, context=contexts[word])
-            if entry == existing:
-                kept += 1
-                action = "unchanged"
-            else:
-                cards[key] = entry
-                unsaved = True
-                pending.append(key)
-                if not use_offline or len(pending) >= 100:
-                    checkpoint(pending)
-                    pending = []
-                if existing:
-                    updated += 1
-                    action = "updated"
+                    _, defs, error = next(results)
+                if error is not None:
+                    errors.append(f"{word} ({error})")
+                    if not summarize:
+                        lines.append(f"{word}: error ({error})")
+                    print(f"  {counter}{word}: error ({error})", file=sys.stderr)
+                    continue
+                if not defs:
+                    missing.append(word)
+                    if not summarize:
+                        lines.append(f"{word}: no '{lang}' entry found, not added")
+                    print(f"  {counter}{word}: not found", file=sys.stderr)
+                    continue
+                source = f"https://en.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
+                entry = replace(existing, definitions=defs, source=source) if existing else CardEntry(defs, source)
+                if contexts and word in contexts:
+                    entry = replace(entry, context=contexts[word])
+                if entry == existing:
+                    kept += 1
+                    action = "unchanged"
                 else:
-                    added += 1
-                    action = "added"
-            if not summarize:
-                lines.append(f"{word}: {action}. {brief(defs)}")
-            print(f"  {counter}{word}: {len(defs)} definition(s)")
+                    cards[key] = entry
+                    unsaved = True
+                    pending.append(key)
+                    if not use_offline or len(pending) >= 100:
+                        checkpoint(pending)
+                        pending = []
+                    if existing:
+                        updated += 1
+                        action = "updated"
+                    else:
+                        added += 1
+                        action = "added"
+                if not summarize:
+                    lines.append(f"{word}: {action}. {brief(defs)}")
+                print(f"  {counter}{word}: {len(defs)} definition(s)")
     finally:
         # Keep the partial group on Ctrl+C or a failed lookup.
         if pending:

@@ -12,7 +12,7 @@ import math
 import os
 import sqlite3
 import sys
-import time
+from contextlib import closing, nullcontext
 from itertools import chain
 from pathlib import Path
 from urllib.parse import quote
@@ -21,7 +21,9 @@ import requests
 
 from .cards import format_back, write_apkg, write_tsv
 from .dictionary import offline
-from .dictionary.wiktionary import fetch_definitions
+from .dictionary.wiktionary import (
+    DEFAULT_DELAY, DEFAULT_WORKERS, MAX_WORKERS, fetch_definitions, fetch_many,
+)
 from .paths import DEFAULT_DB, prepare_default_db
 from .wordlist import read_words, unique_words
 
@@ -43,7 +45,10 @@ def main():
     p.add_argument("--reverse", action="store_true", help="also make definition -> word cards")
     p.add_argument("--legacy-guid-lang", default="en",
                    help="language that keeps pre-multilingual note IDs for this deck (default: en)")
-    p.add_argument("--delay", type=float, default=0.5, help="seconds between requests")
+    p.add_argument("--delay", type=float, default=DEFAULT_DELAY,
+                   help=f"minimum seconds between request starts across all workers (default: {DEFAULT_DELAY})")
+    p.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                   help=f"concurrent online lookups, 1 to {MAX_WORKERS} (default: {DEFAULT_WORKERS})")
     p.add_argument("--offline", nargs="?", const=DEFAULT_DB, metavar="DB",
                    help="look words up in the offline dictionary instead of online "
                         "(default DB: data/wiktionary.db)")
@@ -52,16 +57,20 @@ def main():
         p.error("--max-defs must be positive")
     if not math.isfinite(args.delay) or args.delay < 0:
         p.error("--delay must be finite and non-negative")
+    if not 1 <= args.workers <= MAX_WORKERS:
+        p.error(f"--workers must be between 1 and {MAX_WORKERS}")
     if args.tsv is not None and args.reverse:
         p.error("--reverse requires APKG output, not --tsv")
     try:
-        with requests.Session() as session:
-            _export(p, args, session)
+        _export(p, args)
+    except KeyboardInterrupt:
+        print("Stopped. No file was written.", file=sys.stderr)
+        sys.exit(130)
     except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
         sys.exit(f"Deck export failed: {exc}")
 
 
-def _export(p, args, session):
+def _export(p, args):
     output = Path(args.tsv if args.tsv is not None else args.out).resolve()
     for source in (args.file, args.offline):
         if source and output == Path(source).resolve():
@@ -76,27 +85,36 @@ def _export(p, args, session):
         p.error("give some words or --file")
 
     cards, missing = [], []
-    for i, word in enumerate(words, 1):
-        try:
+    results = (None if args.offline else
+               fetch_many(
+                   words,
+                   lambda word, session: fetch_definitions(
+                       word, args.lang, args.wiki, args.max_defs, not args.no_examples, session),
+                   delay=args.delay,
+                   workers=args.workers,
+               ))
+    with closing(results) if results is not None else nullcontext():
+        for i, word in enumerate(words, 1):
+            error = None
             if args.offline:
-                defs = offline.fetch_definitions(word, args.lang, args.max_defs,
-                                                 not args.no_examples, args.offline)
+                try:
+                    defs = offline.fetch_definitions(word, args.lang, args.max_defs,
+                                                     not args.no_examples, args.offline)
+                except requests.RequestException as e:
+                    defs, error = None, e
             else:
-                if i > 1 and args.delay:
-                    time.sleep(args.delay)
-                defs = fetch_definitions(word, args.lang, args.wiki, args.max_defs,
-                                         not args.no_examples, session)
-        except requests.RequestException as e:
-            print(f"[{i}/{len(words)}] {word}: error ({e})", file=sys.stderr)
-            missing.append(word)
-            continue
-        if defs:
-            source = f"https://{args.wiki}.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
-            cards.append((word, format_back(defs), source, args.lang))
-            print(f"[{i}/{len(words)}] {word}: {len(defs)} definition(s)")
-        else:
-            print(f"[{i}/{len(words)}] {word}: no '{args.lang}' entry found", file=sys.stderr)
-            missing.append(word)
+                _, defs, error = next(results)
+            if error is not None:
+                print(f"[{i}/{len(words)}] {word}: error ({error})", file=sys.stderr)
+                missing.append(word)
+                continue
+            if defs:
+                source = f"https://{args.wiki}.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
+                cards.append((word, format_back(defs), source, args.lang))
+                print(f"[{i}/{len(words)}] {word}: {len(defs)} definition(s)")
+            else:
+                print(f"[{i}/{len(words)}] {word}: no '{args.lang}' entry found", file=sys.stderr)
+                missing.append(word)
 
     if not cards:
         sys.exit("No cards made.")

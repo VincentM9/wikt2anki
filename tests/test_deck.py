@@ -130,13 +130,14 @@ class CommandLineTests(unittest.TestCase):
         Path("words.txt").write_text("# comment\nperro\n\nhola\nnope\n", encoding="utf-8")
         fetch, output = self.run_main("hola", "-f", "words.txt", "--lang", "es", "-o", "out.apkg",
                                       "--deck", "Spanish")
-        self.assertEqual([c.args[0] for c in fetch.call_args_list], ["hola", "perro", "nope"])
+        self.assertEqual(sorted(c.args[0] for c in fetch.call_args_list), ["hola", "nope", "perro"])
         self.assertIn("Wrote 2 cards to out.apkg (deck 'Spanish')", output)
         self.assertIn("Not found: nope", output)
         with zipfile.ZipFile("out.apkg") as package:
             package.extract("collection.anki2", self.root)
         with closing(sqlite3.connect(self.root / "collection.anki2")) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 2)
+            rows = db.execute("SELECT flds FROM notes ORDER BY id").fetchall()
+            self.assertEqual([row[0].split("\x1f")[0] for row in rows], ["hola", "perro"])
 
     def test_tsv_output_and_errors_are_reported(self):
         _, output = self.run_main("hola", "broken", "--tsv", "out.tsv")
@@ -159,21 +160,61 @@ class CommandLineTests(unittest.TestCase):
     def test_clean_word_lists_and_arguments_before_deduplication(self):
         Path("words.txt").write_text("\ufeffperro\n  # ignore\n hola \nperro\n", encoding="utf-8")
         fetch, _ = self.run_main("  hola ", " ", "-f", "words.txt", "--tsv", "out.tsv")
-        self.assertEqual([c.args[0] for c in fetch.call_args_list], ["hola", "perro"])
+        self.assertEqual(sorted(c.args[0] for c in fetch.call_args_list), ["hola", "perro"])
+        import csv
+        with open("out.tsv", encoding="utf-8", newline="") as f:
+            next(f)
+            next(f)
+            rows = list(csv.reader(f, delimiter="\t"))
+        self.assertEqual([row[0] for row in rows], ["hola", "perro"])
 
     def test_request_delay_is_between_attempts_even_after_errors(self):
-        events = []
+        import heapq
+        import threading
+        cond = threading.Condition()
+        now = 0.0
+        starts = []
+        heap = []
+        woken = 0
+
+        def fake_monotonic():
+            with cond:
+                return now
+
+        def fake_sleep(seconds):
+            nonlocal now, woken
+            with cond:
+                target = now + seconds
+                token = (target, threading.get_ident())
+                heapq.heappush(heap, token)
+                cond.notify_all()
+                while not (heap[0] == token and len(starts) >= woken + 1):
+                    if not cond.wait(timeout=1):
+                        break
+                if heap and heap[0] == token:
+                    heapq.heappop(heap)
+                if target > now:
+                    now = target
+                woken += 1
+                cond.notify_all()
+
         def lookup(word, *args):
-            events.append(word)
+            with cond:
+                starts.append((word, now))
+                cond.notify_all()
             if word == "bad":
                 raise requests.Timeout()
             return [("Noun", "a meaning", [])]
 
         with patch("sys.argv", ["deck", "bad", "ok", "last", "--delay", "1", "--tsv", "out.tsv"]), \
                 patch.object(deck, "fetch_definitions", side_effect=lookup), \
-                patch("time.sleep", side_effect=events.append), patch("builtins.print"):
+                patch("time.monotonic", side_effect=fake_monotonic), \
+                patch("time.sleep", side_effect=fake_sleep), patch("builtins.print"):
             deck.main()
-        self.assertEqual(events, ["bad", 1, "ok", 1, "last"])
+        self.assertEqual(sorted(word for word, _ in starts), ["bad", "last", "ok"])
+        times = sorted(t for _, t in starts)
+        for earlier, later in zip(times, times[1:]):
+            self.assertGreaterEqual(later - earlier, 1.0)
 
     def test_nothing_found_exits(self):
         with self.assertRaises(SystemExit) as stop:
@@ -198,6 +239,34 @@ class CommandLineTests(unittest.TestCase):
                 self.run_main()  # no words
             with self.assertRaises(SystemExit):
                 self.run_main("hola", "--offline", "missing.db")
+
+    def test_keyboard_interrupt_exits_130_without_writing_file(self):
+        import io
+        for args, target in (
+            (("deck", "hola", "perro", "-o", "out.apkg"), Path("out.apkg")),
+            (("deck", "hola", "perro", "--tsv", "out.tsv"), Path("out.tsv")),
+        ):
+            with self.subTest(target=target.name):
+                stderr = io.StringIO()
+                calls = []
+
+                def fake_fetch(word, lang, wiki, max_defs, examples, session):
+                    calls.append(word)
+                    if len(calls) == 2:
+                        raise KeyboardInterrupt
+                    return [("Interjection", "hello", [])]
+
+                with patch("sys.argv", list(args)), \
+                        patch("sys.stdout", io.StringIO()), \
+                        patch("sys.stderr", stderr), \
+                        patch("time.sleep"), \
+                        patch.object(deck, "fetch_definitions", side_effect=fake_fetch):
+                    with self.assertRaises(SystemExit) as stop:
+                        deck.main()
+
+                self.assertEqual(stop.exception.code, 130)
+                self.assertIn("Stopped. No file was written.", stderr.getvalue())
+                self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

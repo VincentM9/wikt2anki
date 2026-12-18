@@ -94,7 +94,8 @@ You can give words on the command line and `--file` together. Choose either `--o
 | `--no-examples` | off | Leave out usage examples |
 | `--reverse` | off | Also make definition → word cards (`.apkg` only) |
 | `--legacy-guid-lang` | `en` | Language that uses the older note IDs when updating an existing `.apkg` deck (also available in chat mode) |
-| `--delay` | `0.5` | Seconds to wait between requests |
+| `--delay` | `0.25` | Minimum seconds between request starts across all workers |
+| `--workers` | `3` | Concurrent online lookups (`1` to `3`) |
 | `--wiki` | `en` | Which Wiktionary to query. Only `en` works at present (see [Limitations](#limitations)) |
 | `--offline [DB]` | off | Look words up in a local database instead of online (see [Offline mode](#offline-mode)). `DB` defaults to `data/wiktionary.db` |
 
@@ -426,8 +427,10 @@ Running with and without `--reverse` uses two different note types. Pick one set
 
 ### `.apkg` or `--tsv`
 
-- **`.apkg`** (the default) includes the note type, its styling and the deck. Importing it is a single step.
-- **`--tsv`** writes plain text with three columns: Word, Definition (as HTML) and Source. Use it if you want to map the columns onto your own note type when you import. Anki 2.1.54 and later read the header lines in the file and set the separator and HTML options for you.
+- **`.apkg`** (the default) includes the note type, its styling (with light and night mode support for both word and cloze cards) and the deck. Importing it is a single step.
+- **`--tsv`** writes plain text with three columns: Word, Definition (as semantic HTML using headings, numbered lists and blockquotes so it stays readable unstyled) and Source. Use it if you want to map the columns onto your own note type when you import. Anki 2.1.54 and later read the header lines in the file and set the separator and HTML options for you.
+
+In both formats, Wiktionary source URLs are exported as clickable "Wiktionary" links; custom cards keep plain text sources.
 
 For same-spelling words in multiple languages, use `.apkg` for repeat imports. TSV has no note IDs: select **Duplicate** for existing notes when importing a new multilingual TSV to keep both entries.
 
@@ -471,7 +474,7 @@ wikt2anki/
 
 - **Definitions come only from English Wiktionary.** The script uses Wiktionary's REST definition API, which exists only on en.wiktionary.org. Other wikis respond with HTTP 501, so `--wiki fr` and similar values make every word fail.
 - **Reverse cards** show the selected definitions on the question side and reveal the word and its examples on the answer side. A dictionary gloss can itself mention the word. Use `/preview --reverse` to check it.
-- **Rate limits.** The script waits `--delay` seconds between requests. If Wiktionary still responds with "too many requests" (HTTP 429), the script waits for the time the server asks for, up to 60 seconds, and retries once. If you see repeated errors, increase `--delay`.
+- **Rate limits.** Online lookups run up to `--workers` requests at a time (default `3`, max `3`) and enforce `--delay` seconds (default `0.25`) between request starts across all workers, staying within Wikimedia's published limits. If Wiktionary still responds with "too many requests" (HTTP 429), all workers pause for the time the server asks for, up to 60 seconds, and the request is retried once. If you see repeated errors, increase `--delay` or lower `--workers`.
 - **Only the first definitions are used.** The script takes the first `--max-defs` definitions in page order, which can include entries such as "plural of …". To get more definitions, raise `-n`.
 
 ## Acknowledgements

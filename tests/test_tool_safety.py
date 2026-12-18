@@ -58,18 +58,54 @@ class ToolSafetyTests(unittest.TestCase):
         self.draft.save.assert_not_called()
 
     def test_repeated_words_and_errors_only_wait_between_real_requests(self):
-        events = []
+        import heapq
+        import threading
+        cond = threading.Condition()
+        now = 0.0
+        starts = []
+        heap = []
+        woken = 0
+
+        def fake_monotonic():
+            with cond:
+                return now
+
+        def fake_sleep(seconds):
+            nonlocal now, woken
+            with cond:
+                target = now + seconds
+                token = (target, threading.get_ident())
+                heapq.heappush(heap, token)
+                cond.notify_all()
+                while not (heap[0] == token and len(starts) >= woken + 1):
+                    if not cond.wait(timeout=1):
+                        break
+                if heap and heap[0] == token:
+                    heapq.heappop(heap)
+                if target > now:
+                    now = target
+                woken += 1
+                cond.notify_all()
+
         def fetch(word, *args, **kwargs):
-            events.append(word)
+            with cond:
+                starts.append((word, now))
+                cond.notify_all()
             if word == "bad":
                 raise tools.requests.Timeout()
             return [("Noun", word, [])]
 
         tools.cards["keep", "en"] = tools.CardEntry([], tools.CUSTOM_CARD_SOURCE)
         with patch.object(tools, "fetch_definitions", side_effect=fetch), \
-                patch("time.sleep", side_effect=events.append), patch("builtins.print"):
+                patch("time.monotonic", side_effect=fake_monotonic), \
+                patch("time.sleep", side_effect=fake_sleep), patch("builtins.print"):
             tools.collect_words(["keep", "bad", "ok", " ok ", "Last", "last"], "en", include_known=True)
-        self.assertEqual(events, ["bad", 0.5, "ok", 0.5, "Last", 0.5, "last"])
+        fetched = [word for word, _ in starts]
+        self.assertEqual(sorted(fetched), ["Last", "bad", "last", "ok"])
+        self.assertEqual(len(fetched), 4)
+        times = sorted(t for _, t in starts)
+        for earlier, later in zip(times, times[1:]):
+            self.assertGreaterEqual(later - earlier, 0.25)
 
     def test_text_skips_normalized_deck_matches(self):
         tools.cards["Straße", "de"] = tools.CardEntry([], "")
