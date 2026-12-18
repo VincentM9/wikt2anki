@@ -10,7 +10,7 @@ from anthropic import beta_tool
 from . import transcript
 
 PAGE = 6000
-# These shortcuts attach context up front, including for models that hesitate to call tools.
+# Recognize navigation in old logs only. Never infer permission from prose.
 _HISTORY = re.compile(r"\b(?:chat[ -]+logs?|(?:last|previous|earlier|prior|past|saved)"
                       r"\s+(?:chat|conversation|session)s?)\b", re.I)
 _ACTION = re.compile(r"^\s*(?:(?:okay|ok|please)[, ]+)*(?:(?:can|could|would) you (?:please )?)?"
@@ -57,7 +57,7 @@ def first_prompt(path, *, work=False):
             if is_navigation(text):
                 continue
             if work and (text.startswith("/continue") or text.endswith(".jsonl")
-                         or (wants_latest(text) and " and " not in text.lower())):
+                         or wants_latest(text)):
                 continue
             return " ".join(text.split())[:160]
     return None
@@ -169,16 +169,12 @@ class ChatHistory:
         lines = [f"{p.name}  {first_prompt(p) or '(no conversation)'}" for p in paths]
         return "\n".join(lines) + more if lines else "No previous chat logs found."
 
-    def select(self, filename, *, resume_work=False):
+    def select(self, filename):
         available = self.available()
         if not available:
             raise ValueError("No previous chat logs found.")
         if filename in ("", "latest"):
-            path = None
-            if resume_work:
-                path = next((p for p in available if first_prompt(p, work=True)), None)
-            if path is None:
-                path = next((p for p in available if first_prompt(p)), None)
+            path = next((p for p in available if first_prompt(p, work=True)), None)
             if path is None:
                 raise ValueError("No previous conversation found in the saved logs.")
         else:

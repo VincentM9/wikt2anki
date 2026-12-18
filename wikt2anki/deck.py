@@ -8,9 +8,13 @@ Usage:
 """
 
 import argparse
+import math
 import os
+import sqlite3
 import sys
 import time
+from itertools import chain
+from pathlib import Path
 from urllib.parse import quote
 
 import requests
@@ -19,6 +23,7 @@ from .cards import format_back, write_apkg, write_tsv
 from .dictionary import offline
 from .dictionary.wiktionary import fetch_definitions
 from .paths import DEFAULT_DB, prepare_default_db
+from .wordlist import read_words, unique_words
 
 
 def main():
@@ -30,8 +35,9 @@ def main():
     p.add_argument("--wiki", default="en",
                    help="which Wiktionary to query, i.e. the language of the definitions (default: en)")
     p.add_argument("-d", "--deck", default="Wiktionary Vocabulary", help="Anki deck name")
-    p.add_argument("-o", "--out", default="wiktionary.apkg", help="output .apkg path")
-    p.add_argument("--tsv", help="write a tab-separated text file for Anki's File > Import instead")
+    output = p.add_mutually_exclusive_group()
+    output.add_argument("-o", "--out", default="wiktionary.apkg", help="output .apkg path")
+    output.add_argument("--tsv", help="write a tab-separated text file for Anki's File > Import instead")
     p.add_argument("-n", "--max-defs", type=int, default=3, help="max definitions per word")
     p.add_argument("--no-examples", action="store_true", help="omit usage examples")
     p.add_argument("--reverse", action="store_true", help="also make definition -> word cards")
@@ -42,20 +48,33 @@ def main():
                    help="look words up in the offline dictionary instead of online "
                         "(default DB: data/wiktionary.db)")
     args = p.parse_args()
+    if args.max_defs < 1:
+        p.error("--max-defs must be positive")
+    if not math.isfinite(args.delay) or args.delay < 0:
+        p.error("--delay must be finite and non-negative")
+    if args.tsv is not None and args.reverse:
+        p.error("--reverse requires APKG output, not --tsv")
+    try:
+        with requests.Session() as session:
+            _export(p, args, session)
+    except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
+        sys.exit(f"Deck export failed: {exc}")
+
+
+def _export(p, args, session):
+    output = Path(args.tsv if args.tsv is not None else args.out).resolve()
+    for source in (args.file, args.offline):
+        if source and output == Path(source).resolve():
+            p.error(f"Choose a different output path: {source} is an input file.")
     prepare_default_db(args.offline, args.file)
     if args.offline and not os.path.exists(args.offline):
         p.error(f"{args.offline} not found. Download a language first: "
                 "python run.py dictionary download es")
 
-    words = list(args.words)
-    if args.file:
-        with open(args.file, encoding="utf-8") as f:
-            words += [line.strip() for line in f if line.strip() and not line.startswith("#")]
-    words = list(dict.fromkeys(words))  # dedupe, keep order
+    words = unique_words(chain(args.words, read_words(args.file) if args.file else ()))
     if not words:
         p.error("give some words or --file")
 
-    session = requests.Session()
     cards, missing = [], []
     for i, word in enumerate(words, 1):
         try:
@@ -63,6 +82,8 @@ def main():
                 defs = offline.fetch_definitions(word, args.lang, args.max_defs,
                                                  not args.no_examples, args.offline)
             else:
+                if i > 1 and args.delay:
+                    time.sleep(args.delay)
                 defs = fetch_definitions(word, args.lang, args.wiki, args.max_defs,
                                          not args.no_examples, session)
         except requests.RequestException as e:
@@ -76,17 +97,16 @@ def main():
         else:
             print(f"[{i}/{len(words)}] {word}: no '{args.lang}' entry found", file=sys.stderr)
             missing.append(word)
-        if not args.offline:
-            time.sleep(args.delay)
 
     if not cards:
         sys.exit("No cards made.")
-    if args.tsv:
+    if args.tsv is not None:
         write_tsv(cards, args.tsv)
         print(f"Wrote {len(cards)} cards to {args.tsv}")
     else:
         write_apkg(cards, args.deck, args.out, args.reverse, args.legacy_guid_lang)
-        print(f"Wrote {len(cards)} cards to {args.out} (deck '{args.deck}')")
+        count = len(cards) * (2 if args.reverse else 1)
+        print(f"Wrote {count} cards to {args.out} (deck '{args.deck}')")
     if missing:
         print("Not found: " + ", ".join(missing), file=sys.stderr)
 

@@ -13,7 +13,7 @@ from contextlib import closing
 import anthropic
 
 from . import local, tools, transcript
-from .compaction import ContextBudget, is_context_error
+from .compaction import ContextBudget, SyntheticPrompt, is_context_error
 
 # provider: (API key variable, default model)
 PROVIDERS = {
@@ -28,28 +28,39 @@ PROVIDERS = {
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
-auto_continue = True
+auto_continue = False
 MAX_AUTO_CONTINUES = 25
-CONTINUE_NUDGE = ("Continue working on the remaining parts of my request until everything is "
-                  "completely done. Do not ask for confirmation between steps.")
+MAX_TOOL_CALLS = 100
+MAX_MODEL_REPLIES = 128
+CONTINUE_NUDGE = ("Automated reminder, not user approval. Continue only the remaining requested "
+                  "word collection. Stop for clarification or before removing, saving or overwriting anything.")
+# Match the entire reply: a safe-looking last question can follow a destructive proposal.
 _CONTINUE_PROMPT = re.compile(
-    r"(?:"
-    r"\b(?:want|would you like|shall|should)\s+(?:me\s+to\s+|i\s+)"
-    r"(?:continue|keep\s+going|proceed|go\s+ahead|add\s+(?:more|another|the\s+rest)|"
-    r"do\s+(?:more|another|the\s+(?:next|rest)))"
-    r"|\bdo\s+you\s+want\s+me\s+to\s+(?:continue|keep\s+going|proceed|go\s+ahead|add\s+more)"
-    r"|\b(?:say\s+the\s+word|let\s+me\s+know|tell\s+me)\b[^.?!\n]{0,40}"
-    r"(?:continue|keep\s+going|another\s+batch|next\s+batch|add\s+more)"
-    r"|\bif\s+you\s+want\b[^.?!\n]{0,40}\bi\s+can\s+(?:continue|keep\s+going|add\s+more)"
-    r"|\b(?:ready\s+for|move\s+on\s+to|on\s+to)\s+the\s+next\s+(?:batch|part|step)\??"
-    r")",
+    r"(?:added (?:batch \d+|\d+ (?:words|cards))\.\s+)?"
+    r"(?:ready for the next batch|should i proceed with the next batch|"
+    r"(?:do you want|want|would you like) me to (?:continue|add more)|shall i continue)\?",
     re.I,
 )
+_COLLECTION_TOOLS = {"list_words", "lookup_words", "create_cards", "word_frequency",
+                     "common_words", "add_common_words", "add_words_from_text"}
+
+
+class _TurnLimit:
+    """Shared across runner restarts, context recovery and automatic continuations."""
+
+    def __init__(self):
+        self.calls = self.replies = 0
+
+    def check(self, calls):
+        self.calls += calls
+        self.replies += 1
+        if self.calls > MAX_TOOL_CALLS or self.replies > MAX_MODEL_REPLIES:
+            raise RuntimeError("Per-turn tool or reply limit reached. Review progress before continuing.")
 
 
 def needs_continuation(text):
-    """True when the assistant paused to ask whether to continue an unfinished task."""
-    return bool(text and _CONTINUE_PROMPT.search(text))
+    """Only recognize unambiguous pauses, never generic requests for approval."""
+    return bool(text and _CONTINUE_PROMPT.fullmatch(text.strip()))
 
 
 def run_turn_claude(client, model, messages, tool_list=None, system=None, budget=None):
@@ -61,18 +72,20 @@ def run_turn_claude(client, model, messages, tool_list=None, system=None, budget
     if model == PROVIDERS["claude"][1]:
         options = {"output_config": {"effort": "medium"},
                    "betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
-    tool_list, system = tool_list or tools.TOOLS, system or tools.SYSTEM
+    tool_list, system = tools.TOOLS if tool_list is None else tool_list, system or tools.SYSTEM
     budget = budget or ContextBudget(client, system, tool_list)
     budget.compact(messages)
+    limit = _TurnLimit()
     nudges = 0
     tools_this_round = False
     while True:
         runner = client.beta.messages.tool_runner(
             model=model, max_tokens=16000 if options else 4096, system=system,
-            tools=tool_list, messages=messages, **options)
+            tools=[t for t in tool_list if not nudges or t.name in _COLLECTION_TOOLS],
+            messages=messages, **options)
         with closing(runner):
             try:
-                finished, ran_tools, stop_reason, last_text = _claude_batch(runner, messages, budget)
+                finished, ran_tools, stop_reason, last_text = _claude_batch(runner, messages, budget, limit)
             except anthropic.APIStatusError as exc:
                 if not is_context_error(exc):
                     raise
@@ -81,24 +94,25 @@ def run_turn_claude(client, model, messages, tool_list=None, system=None, budget
         tools_this_round = tools_this_round or ran_tools
         if not finished:
             continue
-        if (auto_continue and nudges < MAX_AUTO_CONTINUES and stop_reason != "refusal"
+        if (auto_continue and nudges < MAX_AUTO_CONTINUES and stop_reason == "end_turn"
                 and (tools_this_round or nudges == 0) and needs_continuation(last_text)):
             nudges += 1
             tools_this_round = False
             print("\n  (continuing automatically…)")
             transcript.record("auto_continue", step=nudges, text=CONTINUE_NUDGE)
-            messages.append({"role": "user", "content": CONTINUE_NUDGE})
+            messages.append(SyntheticPrompt(role="user", content=CONTINUE_NUDGE))
             budget.compact(messages)
             continue
         return
 
 
-def _claude_batch(runner, messages, budget):
+def _claude_batch(runner, messages, budget, limit):
     """Use the SDK runner until the reply finishes or it needs a shorter history."""
     ran_tools = False
     stop_reason = None
     last_text = ""
     for message in runner:
+        limit.check(sum(block.type == "tool_use" for block in message.content))
         if message.stop_reason == "model_context_window_exceeded":
             budget.recover(messages)
             return False, ran_tools, stop_reason, last_text
@@ -106,10 +120,9 @@ def _claude_batch(runner, messages, budget):
         # The runner keeps its own copy of the history, so mirror it for the next turn.
         messages.append({"role": "assistant", "content": message.content})
         usage = getattr(message, "usage", None)
-        if usage:
-            input_tokens = sum(getattr(usage, field, 0) or 0 for field in
-                               ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-            budget.observe(messages[-1], input_tokens, getattr(usage, "output_tokens", None))
+        input_tokens = sum(getattr(usage, field, 0) or 0 for field in
+                           ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
+        budget.observe(messages[-1], input_tokens, getattr(usage, "output_tokens", None))
         stop_reason = message.stop_reason
         transcript.record("model_reply", stop_reason=stop_reason,
                           input_tokens=getattr(usage, "input_tokens", None),
@@ -142,11 +155,12 @@ def _claude_batch(runner, messages, budget):
 def run_turn_openai(client, model, messages, tool_list=None, system=None, budget=None):
     """Same as run_turn_claude, for the Chat Completions API that OpenAI, Gemini,
     OpenRouter and the local servers share."""
-    tool_list = tool_list or tools.TOOLS
+    tool_list = tools.TOOLS if tool_list is None else tool_list
     import openai
     system = system or tools.SYSTEM
     budget = budget or ContextBudget(client, system, tool_list)
     by_name = {t.name: t for t in tool_list}
+    limit = _TurnLimit()
     nudges = 0
     tools_this_round = False
     while True:
@@ -154,7 +168,9 @@ def run_turn_openai(client, model, messages, tool_list=None, system=None, budget
         try:
             resp = client.chat.completions.create(
                 model=model, messages=[{"role": "system", "content": system}, *messages],
-                tools=budget.chat_tools)
+                tools=[schema for schema in budget.chat_tools
+                       if schema["function"]["name"] in by_name
+                       and (not nudges or schema["function"]["name"] in _COLLECTION_TOOLS)])
         except openai.APIStatusError as exc:
             if not is_context_error(exc):
                 raise
@@ -162,6 +178,7 @@ def run_turn_openai(client, model, messages, tool_list=None, system=None, budget
             continue
         budget.retries = 0
         msg = resp.choices[0].message
+        limit.check(len(msg.tool_calls or ()))
         # Keep the whole message: Gemini attaches thought signatures it needs back next time.
         messages.append(msg.model_dump(exclude_none=True))
         usage = getattr(resp, "usage", None)
@@ -175,13 +192,13 @@ def run_turn_openai(client, model, messages, tool_list=None, system=None, budget
             transcript.record("assistant", text=msg.content)
             print(f"\nai> {msg.content.strip()}")
         if not msg.tool_calls:
-            if (auto_continue and nudges < MAX_AUTO_CONTINUES and finish_reason != "content_filter"
+            if (auto_continue and nudges < MAX_AUTO_CONTINUES and finish_reason == "stop"
                     and (tools_this_round or nudges == 0) and needs_continuation(msg.content)):
                 nudges += 1
                 tools_this_round = False
                 print("\n  (continuing automatically…)")
                 transcript.record("auto_continue", step=nudges, text=CONTINUE_NUDGE)
-                messages.append({"role": "user", "content": CONTINUE_NUDGE})
+                messages.append(SyntheticPrompt(role="user", content=CONTINUE_NUDGE))
                 continue
             return
         tools_this_round = True
@@ -189,6 +206,8 @@ def run_turn_openai(client, model, messages, tool_list=None, system=None, budget
             transcript.record("tool_call", id=call.id, name=call.function.name,
                               arguments=call.function.arguments)
             try:
+                if nudges and call.function.name not in _COLLECTION_TOOLS:
+                    raise ValueError("Tool unavailable during automatic continuation.")
                 result = by_name[call.function.name].call(json.loads(call.function.arguments or "{}"))
             except Exception as e:  # report bad tool calls back to the model instead of crashing
                 result = f"Error: {e}"
@@ -257,7 +276,7 @@ def ask_for_provider():
 
 
 def check_key(api, client):
-    """Return why the key doesn't work, or None if it does. These checks are free."""
+    """Return a credential rejection or None. Raise RuntimeError for other failures."""
     try:
         if str(client.base_url).startswith(OPENROUTER_BASE_URL):
             client.get("/key", cast_to=object)  # OpenRouter lists models even for bad keys
@@ -267,11 +286,14 @@ def check_key(api, client):
         detail = str(e.message)
         if client.api_key:
             detail = detail.replace(client.api_key, "[REDACTED]")
-        return f"API check failed (HTTP {e.status_code}): {detail}"
+        problem = f"API check failed (HTTP {e.status_code}): {detail}"
+        if e.status_code in (401, 403):
+            return problem
+        raise RuntimeError(problem) from None
     except api.APIConnectionError:
         if client.api_key == "local":
-            sys.exit(local.server_down(str(client.base_url)))
-        sys.exit("Couldn't reach the API. Check your internet connection.")
+            raise RuntimeError(local.server_down(str(client.base_url))) from None
+        raise RuntimeError("Couldn't reach the API. Check your internet connection.") from None
     return None
 
 

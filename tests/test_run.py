@@ -44,10 +44,13 @@ class RunPyTests(unittest.TestCase):
         self.venv.mkdir()
         with self.fake_run(), patch("sys.stderr"):
             run.install_requirements()
-            run.install_requirements()  # stamp is newer: nothing to do
-            self.assertEqual(sum("pip" in c for c in self.calls), 1)
             future = time.time() + 10
             os.utime(self.requirements, (future, future))
+            run.install_requirements()  # unchanged bytes despite a newer timestamp
+            self.assertEqual(sum("pip" in c for c in self.calls), 1)
+            self.requirements.write_text("rich\n")
+            past = time.time() - 100
+            os.utime(self.requirements, (past, past))
             run.install_requirements()
         self.assertEqual(sum("pip" in c for c in self.calls), 2)
 

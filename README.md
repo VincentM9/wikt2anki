@@ -12,6 +12,7 @@ The easiest way is `run.py`, which works on Linux, macOS and Windows. The first 
 
 ```sh
 python run.py chat                          # chat with an AI that builds the deck
+python run.py chat --commands-only          # edit cards without an AI or API key
 python run.py deck hello world serendipity  # make a deck from a word list
 python run.py dictionary download es        # download a language for offline lookups
 python run.py -m unittest discover tests    # run the tests
@@ -39,6 +40,21 @@ python run.py deck hello world serendipity
 
 This writes `wiktionary.apkg`. To use it, double-click the file or use **File > Import** in Anki. The cards go into a deck called "Wiktionary Vocabulary".
 
+### Edit a deck without an API key
+
+Run `python run.py chat --commands-only` to open the deck editor without signing in or starting a model server. Try these commands at the `you>` prompt:
+
+```text
+/card es: buenos días | good morning
+/preview
+/undo
+/redo
+/save greetings.apkg
+quit
+```
+
+Use `python run.py chat --commands-only --resume` to reopen the latest draft, including one started with an AI. You can also [look up words, choose meanings and make cloze cards](#commands). Dictionary lookups use Wiktionary unless you pass `--offline` and have the requested language installed.
+
 ## Usage
 
 ```sh
@@ -54,7 +70,7 @@ python run.py deck -f words.txt --tsv words.tsv
 
 ### Word lists
 
-Put one word or phrase per line. Blank lines and lines that start with `#` are skipped, and duplicates are removed, keeping the first occurrence.
+Put one word or phrase per line in a UTF-8 file. A byte-order mark is fine. The app trims surrounding whitespace, skips blank lines and comments starting with `#`, and keeps the first occurrence of each spelling. Case matters.
 
 ```text
 # chapter 3
@@ -63,7 +79,7 @@ ephemeral
 red herring
 ```
 
-You can give words on the command line and `--file` together.
+You can give words on the command line and `--file` together. Choose either `--out` or `--tsv` and use a different path from your word list and offline database.
 
 ### Options
 
@@ -277,11 +293,11 @@ Logging starts after sign-in and draft selection. The file includes the provider
 
 ### Continuing a previous conversation
 
-Type `/continue` for a recap of the latest saved conversation, or ask “Continue our last chat and remind me which words we were working on.” To choose an older session, type `/history` and then `/continue` followed by its filename.
+Type `/history` to list saved conversations locally. Use `/continue` for a recap of the latest saved conversation, or `/continue` followed by a filename to select an older session.
 
-“Continue the work you were doing from the chat log” brings the last substantive conversation into the current request. All models, including local ones, receive the `list_chat_logs` and `read_chat_log` tools from the first turn. A general history request lets the model look back through earlier sessions. Selecting a specific filename shares that conversation. If the model requests broader access, the interactive chat can ask you first.
+`/continue` shares an excerpt of the selected conversation with the current model, including when you use a cloud provider. Mentioning a previous conversation in an ordinary message does not automatically attach it. Selecting one chat does not grant access to all other logs.
 
-Selecting a log sends an excerpt of that conversation to the current model. During this chat the model can read more of the selected log, including tool results, in small pages. This works across providers and with `--no-log`. To bring back the actual cards too, start chat with `--resume` and select the corresponding log.
+During this chat the model can read more of the selected log, including tool results, in small pages. This works across providers and with `--no-log`. To bring back the actual cards too, start chat with `--resume` and select the corresponding log.
 
 Type `/clear` to start fresh in the same chat. It erases the current session’s saved transcript and clears the model’s conversation, including any attached log or compaction summary. New messages go into the same log file when logging is enabled. Your deck, drafts, and other sessions’ logs are kept.
 
@@ -297,16 +313,22 @@ Compaction runs locally on the messages sent to the model. The saved JSONL trans
 
 ### Commands
 
-Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` to skip deck checkpoints. Use `/save` to export an Anki package or TSV.
+Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Online lookups save each change immediately. Offline lookups save every 100 changes and at the end of the batch, including when you press Ctrl+C.
+
+Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` to skip deck checkpoints. Use `/save` to export an Anki package or TSV.
 
 You can also change the deck yourself with commands. They don't use the AI, so they're instant, free, and keep working if your key stops working. Type `/help` to see them:
 
 | Command | What it does |
 |---|---|
 | `/add es: hola, gracias, buenos días` | Look up words and add them. The prefix (`es:`, `fr:`, ...) picks the language; without one, `/add` uses the language of the last lookup. |
-| `/add words.txt` | Add every word in a text file, one per line, like `deck -f`. This is the way to add hundreds of words: asking the AI for that many in one message works badly. |
+| `/card es: gracias \| thank you` | Add a custom card without a lookup. The first vertical bar separates the front from the answer. Existing cards with the same front and language are kept. |
+| `/add-file words.txt` | Look up words from a text file, one per line, like `deck -f`. Lookups may go online. |
+| `/remove-file words.txt` | Remove the words listed in a text file. `/add` and `/remove` treat words as literal text even when a file has the same name. |
 | `/remove gracias` | Remove words (`/remove es: hola` if the word is in the deck in more than one language). |
 | `/list` | Show the words in the deck. |
+| `/undo`, `/redo` | Step through the last 20 deck edits in this session. Each command or AI turn counts as one edit, even if it changed many cards. A new edit clears redo. Exported files and your known-word list are independent of undo. |
+| `/auto on` | Opt in to automatic replies to recognized batch prompts. This is off by default. Use `/auto off` to stop automatic replies. |
 | `/preview es: banco` | Show the front, numbered meanings, examples and source. Use `/preview` alone for the last word added, or `/preview --reverse es: banco` to check the reverse question. |
 | `/keep es: banco 2` | Choose which meanings to export. Use `2,3` to keep several or `all` to restore them. The numbers stay the same after editing. |
 | `/mine es: episode.srt` | Choose words from Spanish or English subtitles (`es:` or `en:`). The exported card includes the original sentence, filename and timestamp. Enter cancels before lookup. |
@@ -398,6 +420,8 @@ The "Not found" list at the end includes words that have no entry in the chosen 
 
 Note IDs distinguish the deck, word and language. With the same deck name and options, you can regenerate and re-import a package without duplicating notes. English keeps the older word-only IDs by default. **If you previously imported a non-English deck**, pass `--legacy-guid-lang fr` (or its original language) on every export for that deck, including in chat mode. This lets Anki match your old notes and preserve their review history. Older IDs did not distinguish different languages for the same spelling; only one language can inherit those IDs in a given deck.
 
+If a deck name, word or language code contains `__` or starts or ends with `_`, its note ID may differ from older exports to avoid collisions. Back up your Anki collection and check for duplicates when re-importing those decks.
+
 Running with and without `--reverse` uses two different note types. Pick one setting for each deck and keep using it.
 
 ### `.apkg` or `--tsv`
@@ -417,6 +441,7 @@ tests/                  unit and end-to-end tests: python run.py -m unittest dis
 wikt2anki/
   __main__.py           python -m wikt2anki <command>
   deck.py               the deck command
+  wordlist.py           reading and deduplicating words for deck and chat
   cards.py              writing .apkg and .tsv files
   paths.py              where the data and .env are kept
   app_update.py         /update app
@@ -424,6 +449,7 @@ wikt2anki/
     app.py                start-up and the chat loop
     tools.py              the deck being built and the tools the AI can call
     commands.py           /add, /remove, /save, ...
+    edits.py              session undo and redo
     providers.py          Claude, OpenAI, Gemini, OpenRouter: clients, keys, tool loops
     local.py              finding local model servers
     auth.py               the .env file and OpenRouter browser login

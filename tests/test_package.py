@@ -60,6 +60,18 @@ class LegacyDatabaseTests(unittest.TestCase):
                          ["kaikki.org-dictionary-French.jsonl.gz", "wiktionary.db"])
         self.assertTrue((self.root / "notes.txt").exists())
 
+    def test_legacy_downloads_stay_usable_and_directories_are_skipped(self):
+        with closing(sqlite3.connect(self.old_db)) as db:
+            db.execute("CREATE TABLE entries (word)")
+        dump = self.root / "kaikki.org-dictionary-English.jsonl"
+        dump.write_text("original")
+        folder = self.root / "kaikki.org-dictionary-French.jsonl"
+        folder.mkdir()
+        paths.prepare_default_db(paths.DEFAULT_DB)
+        self.assertTrue(folder.is_dir())
+        self.assertEqual(dump.read_text(), "original")
+        self.assertEqual((Path(paths.DATA_DIR) / dump.name).read_text(), "original")
+
     def test_explicit_database_and_build_input_stay_usable(self):
         from wikt2anki.dictionary import cli
         dump = self.root / "kaikki.org-dictionary-English.jsonl"

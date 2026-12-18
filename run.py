@@ -11,7 +11,9 @@ installing requirements.txt first if needed. Works on Linux, macOS and Windows.
 Packages are reinstalled automatically whenever requirements.txt changes.
 """
 
+import hashlib
 import os
+from pathlib import Path
 import shutil
 import signal
 import subprocess
@@ -51,14 +53,17 @@ def create_venv():
 
 
 def install_requirements():
-    if os.path.exists(STAMP) and os.path.getmtime(STAMP) >= os.path.getmtime(REQUIREMENTS):
+    digest = hashlib.sha256(Path(REQUIREMENTS).read_bytes()).hexdigest().encode("ascii")
+    stamp = Path(STAMP)
+    if stamp.is_file() and stamp.read_bytes() == digest:
         return
+    stamp.unlink(missing_ok=True)  # A failed install can leave a partially updated environment.
     print("Installing requirements ...", file=sys.stderr)
     result = subprocess.run([VENV_PYTHON, "-m", "pip", "install", "--quiet",
                              "--disable-pip-version-check", "-r", REQUIREMENTS])
     if result.returncode != 0:
         sys.exit("Installing requirements failed (see the pip output above).")
-    open(STAMP, "w").close()
+    stamp.write_bytes(digest)
 
 
 def main():
@@ -76,8 +81,13 @@ def main():
     env = dict(os.environ)
     env["PYTHONPATH"] = os.pathsep.join(p for p in (HERE, env.get("PYTHONPATH")) if p)
     # Ctrl+C goes to the child script too. Let it handle it, and just pass on its exit code.
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    return subprocess.run([VENV_PYTHON, *args], env=env).returncode
+    # A caught signal resets on exec; SIG_IGN would persist in the child.
+    previous = signal.signal(signal.SIGINT, lambda *_: None)
+    try:
+        code = subprocess.run([VENV_PYTHON, *args], env=env).returncode
+        return 130 if code == -signal.SIGINT else code
+    finally:
+        signal.signal(signal.SIGINT, previous)
 
 
 if __name__ == "__main__":

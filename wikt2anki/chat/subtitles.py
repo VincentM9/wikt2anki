@@ -2,13 +2,12 @@
 
 import html
 import re
-import unicodedata
 from collections import Counter
 from pathlib import Path
 
 from ..cards import SubtitleCue
 from . import tools
-from .known import WORD, normalized, vocabulary
+from .known import normalized, tokens, vocabulary
 
 STAMP = r"\d{2,}:[0-5]\d:[0-5]\d[,\.]\d{3}"
 TIMING = re.compile(rf"({STAMP})\s*-->\s*({STAMP})(?:\s+.*)?")
@@ -30,10 +29,11 @@ def candidates(path):
         text = " ".join(" ".join(lines[1:]).split())
         text = html.unescape(re.sub(r"<[^>]*>|\{\\[^}]*\}", "", text)).strip()
         cue = SubtitleCue(path.name, match[1], text)
-        for word in WORD.findall(unicodedata.normalize("NFC", text).casefold()):
-            counts[word] += 1
-            first.setdefault(word, cue)
-    return [(word, n, first[word]) for word, n in counts.most_common()], malformed
+        for word in tokens(text):
+            key = normalized(word)
+            counts[key] += 1
+            first.setdefault(key, (word, cue))
+    return [(first[key][0], n, first[key][1]) for key, n in counts.most_common()], malformed
 
 
 def mine(lang, filename):
@@ -51,7 +51,8 @@ def mine(lang, filename):
     skipped = sum(normalized(word) in known for word, _, _ in rows)
     if skipped:
         print(f"Skipped {skipped} known word(s).")
-    rows = [row for row in rows if normalized(row[0]) not in known and (row[0], lang) not in tools.cards]
+    excluded = tools.deck_words(lang).union(known)
+    rows = [row for row in rows if normalized(row[0]) not in excluded]
     if not rows:
         print("No new subtitle words.")
         return False

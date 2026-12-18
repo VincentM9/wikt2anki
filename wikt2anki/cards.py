@@ -4,9 +4,15 @@ imports (.apkg packages, or .tsv text files for File > Import)."""
 import csv
 import hashlib
 import html
+import itertools
+import json
 import os
 import re
+import sqlite3
 import tempfile
+import time
+import zipfile
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -124,6 +130,24 @@ def stable_id(name):
     return int(hashlib.sha1(name.encode()).hexdigest()[:8], 16) | (1 << 30)
 
 
+def _fronts(cards, default_lang="en"):
+    rows = list(cards)
+    languages = {}
+    for word, _, _, *codes in rows:
+        languages.setdefault(word, set()).add(codes[0] if codes else default_lang)
+    for word, back, source, *codes in rows:
+        lang = codes[0] if codes else default_lang
+        front = f"{word} [{lang}]" if len(languages[word]) > 1 else word
+        yield word, back, source, lang, html.escape(front)
+
+
+def _guid(genanki, *parts):
+    # genanki joins components with '__'. Also avoid ambiguous boundary runs.
+    if any("__" in part or part.startswith("_") or part.endswith("_") for part in parts):
+        return genanki.guid_for(json.dumps(parts).encode().hex())
+    return genanki.guid_for(*parts)
+
+
 def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en", *, clozes=None,
                pronunciations=None, media_dir=None):
     import genanki
@@ -158,11 +182,9 @@ def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en",
             templates=[{"name": "Sentence", "qfmt": "{{cloze:Text}}",
                         "afmt": "{{cloze:Text}}<hr>{{Extra}}<br>{{Source}}"}])
     media = set()
-    for card in cards:
-        word, back, source = card[:3]
-        lang = card[3] if len(card) == 4 else legacy_guid_lang
-        guid = (genanki.guid_for(deck_name, word) if lang == legacy_guid_lang
-                else genanki.guid_for(deck_name, word, lang))
+    for word, back, source, lang, front in _fronts(cards, legacy_guid_lang):
+        guid = (_guid(genanki, deck_name, word) if lang == legacy_guid_lang
+                else _guid(genanki, deck_name, word, lang))
         pronunciation = (pronunciations or {}).get((word, lang))
         if pronunciation:
             source = html.escape(source) + pronunciation.answer_html()
@@ -170,7 +192,7 @@ def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en",
                 media.add(str(Path(media_dir, pronunciation.media)))
         deck.add_note(genanki.Note(
             model=model,
-            fields=[html.escape(word), back, source],
+            fields=[front, back, source],
             guid=guid,
         ))
         for deletion in (clozes or {}).get((word, lang), ()):
@@ -179,18 +201,32 @@ def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en",
             deck.add_note(genanki.Note(model=cloze_model, guid=cloze_guid,
                                        fields=[deletion.markup(), back, source]))
     package = genanki.Package(deck)
-    package.media_files = sorted(media)
+
     # A missing recording or an interrupted export must leave any previous deck usable.
     with tempfile.TemporaryDirectory(dir=Path(out_path).parent) as directory:
         staged = Path(directory, "deck.apkg")
-        package.write_to_file(str(staged))
+        # genanki.write_to_file leaves an unmanaged SQLite file in system temp.
+        database = Path(directory, "collection.anki2")
+        with closing(sqlite3.connect(database)) as db:
+            now = time.time()
+            package.write_to_db(db.cursor(), now, itertools.count(int(now * 1000)))
+            db.commit()
+        with zipfile.ZipFile(staged, "w") as archive:
+            archive.write(database, database.name)
+            names = {}
+            for index, path in enumerate(sorted(media)):
+                names[str(index)] = Path(path).name
+                archive.write(path, str(index))
+            archive.writestr("media", json.dumps(names))
         os.replace(staged, out_path)
 
 
 def write_tsv(cards, out_path):
-    with open(out_path, "w", encoding="utf-8", newline="") as f:
-        f.write("#separator:tab\n#html:true\n")
-        writer = csv.writer(f, delimiter="\t", quoting=csv.QUOTE_ALL)
-        for card in cards:
-            word, back, source = card[:3]
-            writer.writerow([html.escape(word), back, source])
+    with tempfile.TemporaryDirectory(dir=Path(out_path).parent) as directory:
+        staged = Path(directory, "deck.tsv")
+        with open(staged, "w", encoding="utf-8", newline="") as f:
+            f.write("#separator:tab\n#html:true\n")
+            writer = csv.writer(f, delimiter="\t", quoting=csv.QUOTE_ALL)
+            for _, back, source, _, front in _fronts(cards):
+                writer.writerow([front, back, source])
+        staged.replace(out_path)

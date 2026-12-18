@@ -43,7 +43,10 @@ def window_tokens(client, provider, model):
                 return 128000
             return None
         root = str(client.base_url).rstrip("/").removesuffix("/v1")
-        rows = api.get("/models", cast_to=object)["data"]
+        try:
+            rows = api.get("/models", cast_to=object)["data"]
+        except METADATA_ERRORS:
+            rows = []  # Native endpoints can still report a loaded instance.
         for row in rows:
             if row["id"] == model:
                 window = positive((row.get("meta") or {}).get("n_ctx")) or positive(row.get("max_model_len"))

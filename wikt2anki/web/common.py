@@ -43,6 +43,11 @@ def fetch(url, *, timeout, data=None, headers=None):
                                    f"the reply is bigger than {MAX_RESPONSE_BYTES:,} bytes")
             # requests assumes Latin-1 for text without a charset; these services send UTF-8.
             charset = "charset=" in reply.headers.get("Content-Type", "").lower()
-            return body.decode(reply.encoding if charset else "utf-8", errors="replace")
+            if charset and reply.encoding:
+                try:
+                    return body.decode(reply.encoding, errors="replace")
+                except (LookupError, ValueError):
+                    pass
+            return body.decode("utf-8", errors="replace")
     except requests.RequestException as e:
         raise WebError("unavailable", f"couldn't reach {url.split('/')[2]}: {e}") from None

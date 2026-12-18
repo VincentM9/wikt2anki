@@ -68,7 +68,6 @@ jobs:
 
       - name: Changing requirements.txt triggers a reinstall
         run: |
-          sleep 1
-          touch requirements.txt
+          echo "# CI cache check" >> requirements.txt
           python run.py 2>&1 | tee reinstall.log
           grep -q "Installing requirements" reinstall.log

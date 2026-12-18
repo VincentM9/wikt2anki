@@ -36,9 +36,15 @@ class Draft:
                 (draft_id,)).fetchone()
             if version != 1:
                 raise ValueError(f"unsupported draft version {version}")
+            if (type(revision) is not int or not 1 <= revision < 2**63 - 1
+                    or dirty not in (0, 1) or not all(isinstance(v, str) and v.strip()
+                                                    for v in (draft_id, lang, guid_lang))):
+                raise ValueError("invalid draft metadata")
             cards = {}
             for word, code, payload in db.execute(
                     "SELECT word, lang, payload FROM cards WHERE draft=? ORDER BY rowid", (draft_id,)):
+                if not all(isinstance(v, str) and v.strip() for v in (word, code)):
+                    raise ValueError("invalid card key in draft")
                 data = json.loads(payload)
                 defs = data["definitions"]
                 if not isinstance(defs, list) or not defs or not all(

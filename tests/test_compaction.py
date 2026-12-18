@@ -137,6 +137,50 @@ class CompactionTests(unittest.TestCase):
             self.assertTrue(budget.compact(messages))
         self.assertEqual(messages[-1], user("Continue"))
 
+    def test_usage_only_applies_to_latest_assistant(self):
+        messages = earlier_turn()
+        budget = compaction.ContextBudget(None, "sys", [], window=1000)
+        budget.observe(messages[-1], 990, 1)
+        messages.extend([user("next"), {"role": "assistant", "content": "done"}])
+        self.assertEqual(budget.token_count(messages), (None, None))
+
+    def test_discovery_retries_after_successful_replies_not_every_compact(self):
+        for provider in ("local", "openrouter"):
+            with self.subTest(provider=provider), patch.object(
+                    context_window, "window_tokens", side_effect=[None, None, 1000]) as lookup:
+                budget = compaction.ContextBudget(Mock(), "sys", [], provider=provider, model="model")
+                messages = earlier_turn()
+                for i in range(3):
+                    budget.compact(messages)
+                    budget.compact(messages)
+                    self.assertEqual(lookup.call_count, i + 1)
+                    budget.observe(messages[-1], 1, 1)
+                self.assertEqual(budget.window, 1000)
+
+    def test_native_window_when_standard_listing_fails(self):
+        client = Mock(base_url="http://localhost/v1")
+        client.with_options.return_value.get.side_effect = [
+            error(openai, 503, "busy"), {"models": [{"name": "model", "context_length": 4000}]}]
+        self.assertEqual(context_window.window_tokens(client, "local", "model"), 4000)
+
+    def test_counter_retries_after_transient_failure_and_new_reply(self):
+        client = Mock()
+        api = client.with_options.return_value
+        api.beta.messages.count_tokens.side_effect = [error(anthropic, 503, "busy"), NS(input_tokens=9)]
+        budget = compaction.ContextBudget(client, "sys", [], provider="claude", window=1000)
+        messages = earlier_turn()
+        self.assertEqual(budget.token_count(messages), (None, None))
+        budget.observe(messages[-1], 1, 1)
+        self.assertEqual(budget.token_count(messages), (9, "counted"))
+
+    def test_threshold_is_private(self):
+        import os
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as folder:
+            compaction.configure_threshold(Mock(), "42", folder)
+            if os.name != "nt":
+                self.assertEqual((Path(folder) / "autocompact.txt").stat().st_mode & 0o077, 0)
+
     def test_disabled_threshold_skips_counting_and_still_recovers_from_overflow(self):
         budget = compaction.ContextBudget(None, "sys", [], provider="local")
         budget.percent = None

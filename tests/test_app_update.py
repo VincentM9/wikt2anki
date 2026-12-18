@@ -45,6 +45,24 @@ class AppUpdateTests(unittest.TestCase):
         git(self.other, "commit", "-q", "-am", "Release v2")
         git(self.other, "push", "-q")
 
+    def test_worktree_updates(self):
+        linked = self.app.parent / "linked"
+        git(self.app, "worktree", "add", "-b", "tracked", str(linked), "origin/main")
+        git(linked, "branch", "--set-upstream-to=origin/main")
+        self.publish_v2()
+        with patch.object(app_update, "APP_DIR", str(linked)):
+            self.assertTrue(app_update.update_app())
+        self.assertEqual((linked / "chat.py").read_text(), "v2\n")
+
+    def test_command_failure_is_nonzero_but_current_is_success(self):
+        from wikt2anki import __main__ as entry
+        with patch("sys.argv", []):
+            self.assertEqual(entry.main(["dictionary", "update", "app"]), 0)
+            git(self.app, "remote", "set-url", "origin", str(self.app / "gone"))
+            with self.assertRaises(SystemExit) as error:
+                entry.main(["offline.py", "update", "app"])
+            self.assertEqual(error.exception.code, 1)
+
     def test_up_to_date(self):
         self.assertFalse(app_update.update_app())
         self.assertIn("up to date", self.output.getvalue())

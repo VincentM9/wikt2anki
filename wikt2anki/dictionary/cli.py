@@ -10,13 +10,24 @@ Files come from https://kaikki.org/dictionary/ (one per language, or rawdata.htm
 """
 
 import argparse
+import sqlite3
 import sys
+import zlib
 
 from ..paths import DEFAULT_DB, prepare_default_db
 from . import offline
 
 
 def main():
+    try:
+        _main()
+    except (OSError, EOFError, ValueError, sqlite3.Error, zlib.error, OverflowError) as exc:
+        sys.exit(str(exc))
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+def _main():
     p = argparse.ArgumentParser(description="The offline dictionary: Wiktionary data from kaikki.org.")
     sub = p.add_subparsers(dest="command", required=True)
     b = sub.add_parser("build", help="build the lookup database from a kaikki.org .jsonl or .jsonl.gz file")
@@ -44,33 +55,31 @@ def main():
         from .. import app_update
         app_update.update_app()
         return
+    if args.command == "lookup" and args.max_defs <= 0:
+        p.error("--max-defs must be positive")
     prepare_default_db(args.db, getattr(args, "dump", None))
 
     if args.command in ("languages", "download", "update"):
         from . import downloads  # needs rich, which only these commands use
         if args.command == "languages":
-            downloads.show_languages(args.db)
+            success = downloads.show_languages(args.db)
         elif args.command == "download":
-            downloads.download_languages(args.languages, args.db)
+            success = downloads.download_languages(args.languages, args.db)
         else:
-            downloads.update_languages(args.languages, args.db)
+            success = downloads.update_languages(args.languages, args.db)
+        if success is False:
+            sys.exit(1)
         return
 
     if args.command == "build":
         if not args.lang:
             print("No --lang given: including every language. This takes much longer and makes "
                   "a much bigger database.", file=sys.stderr)
-        try:
-            kept, counts = offline.build(args.dump, args.db, args.lang)
-        except ValueError as e:
-            sys.exit(str(e))
+        kept, counts = offline.build(args.dump, args.db, args.lang)
         print(f"Saved {kept:,} entries to {args.db}: "
               + ", ".join(f"{code} {n:,}" for code, n in counts))
     else:
-        try:
-            defs = offline.fetch_definitions(args.word, args.lang, args.max_defs, db_path=args.db)
-        except FileNotFoundError as e:
-            sys.exit(str(e))
+        defs = offline.fetch_definitions(args.word, args.lang, args.max_defs, db_path=args.db)
         if not defs:
             sys.exit(f"No '{args.lang}' entry for {args.word!r} in {args.db}.")
         for pos, gloss, exs in defs:

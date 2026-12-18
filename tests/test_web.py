@@ -54,6 +54,15 @@ class UrlTests(unittest.TestCase):
 
 class SearchTests(unittest.TestCase):
 
+    def test_malformed_envelopes_are_unavailable(self):
+        for message in (None, [], {}, {"error": "bad"}, {"result": 1},
+                        *({"result": {"content": value}} for value in
+                          (None, {}, [], [None], [{"type": "text", "text": 4}]))):
+            with self.subTest(message=message), patch.object(exa, "fetch", return_value=json.dumps(message)):
+                with self.assertRaises(web.WebError) as caught:
+                    web.search("word")
+                self.assertEqual(caught.exception.kind, "unavailable")
+
     def test_results_are_parsed(self):
         with patch.object(exa, "fetch", return_value=exa_reply()) as fetch:
             results = web.search("spanish frequency", limit=20)
@@ -91,6 +100,20 @@ class SearchTests(unittest.TestCase):
 
 
 class ReadTests(unittest.TestCase):
+
+    def test_empty_jina_falls_back_without_splitting_page_headings(self):
+        text = "first\nTitle: second\nlast"
+        for body in ("", "Title: Empty\nMarkdown Content:\n ",
+                     "Warning: Content truncated\nMarkdown Content:\nshort"):
+            with self.subTest(body=body), patch.object(reader, "fetch", return_value=body), \
+                    patch.object(reader, "exa_call", return_value="Title: Page\nText:\n" + text):
+                self.assertEqual(web.read_page("example.com")["text"], text)
+
+    def test_page_limit_applies_to_either_provider(self):
+        for body in ("abcdef", ""):
+            with self.subTest(body=body), patch.object(reader, "fetch", return_value=body), \
+                    patch.object(reader, "exa_call", return_value="abcdef"):
+                self.assertEqual(web.read_page("example.com", max_characters=3)["text"], "abc")
 
     def test_jina_page(self):
         body = ("Title: Hola\n\nURL Source: https://example.com/\n\nMarkdown Content:\n"
@@ -179,6 +202,12 @@ class FetchTests(unittest.TestCase):
         reply.__enter__ = lambda self: self
         reply.__exit__ = lambda self, *a: None
         return reply
+
+    def test_unknown_encoding_falls_back_to_utf8(self):
+        response = self.response(chunks=["été".encode()], content_type="text/plain; charset=bogus")
+        response.encoding = "bogus"
+        with patch.object(common.session, "request", return_value=response):
+            self.assertEqual(common.fetch("https://x.com", timeout=1), "été")
 
     def test_utf8_without_charset_size_limit_and_errors(self):
         with patch.object(common.session, "request",

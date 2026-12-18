@@ -66,6 +66,12 @@ class DiscoverTests(unittest.TestCase):
                 patch.object(local.Server, "installed", installed_check):
             return local.discover(urls)
 
+    def test_bad_model_ids_do_not_break_discovery(self):
+        for bad in (None, 123, "", [], {}):
+            with self.subTest(bad=bad):
+                found = self.discover({LM_STUDIO.url + "/models": {"data": [{"id": bad}, {"id": "chat"}]}})
+                self.assertEqual(local.pick(found), (LM_STUDIO.url, "chat"))
+
     def test_running_and_installed_servers(self):
         found = self.discover({"http://localhost:11434/v1/models": {"data": [{"id": "gemma"}]}},
                               installed={"LM Studio"})

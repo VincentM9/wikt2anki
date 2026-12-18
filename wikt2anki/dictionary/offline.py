@@ -8,6 +8,7 @@ import gzip
 import io
 import json
 import os
+import re
 import sqlite3
 import time
 from contextlib import closing
@@ -53,19 +54,35 @@ def compact_senses(senses):
     return out
 
 
-_languages = {}  # db_path -> language codes, see languages()
+def valid_code(code):
+    return isinstance(code, str) and bool(re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]+)*", code))
 
 
-def build(dump_path, db_path=DEFAULT_DB, langs=None, progress=None):
+_languages = {}  # db_path -> (connection, data version, local changes, codes)
+
+
+def build(dump_path, db_path=DEFAULT_DB, langs=None, progress=None, *, on_built=None):
     """Read a wiktextract .jsonl(.gz) file and store the entries for `langs` (all if None).
 
     `progress(fraction_read, entries_kept)` is called regularly if given; otherwise
     progress is printed.
     """
-    _languages.pop(db_path, None)  # the set of languages may change
+    if langs is not None:
+        langs = tuple(langs)
+        if not langs or not all(map(valid_code, langs)):
+            raise ValueError("Invalid language code selection")
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     with closing(sqlite3.connect(db_path)) as db, db:
-        return _build(db, dump_path, langs, progress)
+        db.execute("BEGIN IMMEDIATE")
+        result = _build(db, os.fspath(dump_path), langs, progress)
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dumps'").fetchone():
+            if langs:
+                db.executemany("DELETE FROM dumps WHERE lang_code = ?", [(code,) for code in langs])
+            else:
+                db.execute("DELETE FROM dumps")
+        if on_built:
+            on_built(db, result[0])
+        return result
 
 
 def _build(db, dump_path, langs, progress=None):
@@ -96,11 +113,22 @@ def _build(db, dump_path, langs, progress=None):
                 print(f"\r  {raw.tell() / total:6.1%} read, {kept:,} entries kept, "
                       f"{last - start:.0f}s", end="", flush=True)
             d = json.loads(line)
+            if not isinstance(d, dict):
+                raise ValueError(f"Invalid entry on line {lines}")
             if "word" not in d or "senses" not in d:
                 continue  # redirects and other non-entry pages
-            if langs and d.get("lang_code") not in langs:
+            if not valid_code(d.get("lang_code")):
+                if langs:
+                    continue
+                raise ValueError(f"Invalid lang_code on line {lines}")
+            if langs and d["lang_code"] not in langs:
                 continue
-            senses = compact_senses(d["senses"])
+            try:
+                senses = compact_senses(d["senses"])
+                if not isinstance(d["word"], str) or not isinstance(d.get("pos", ""), str):
+                    raise ValueError(f"Invalid word or part of speech on line {lines}")
+            except (AttributeError, TypeError, KeyError) as exc:
+                raise ValueError(f"Invalid senses on line {lines}") from exc
             if not senses:
                 continue
             word = d["word"]
@@ -130,14 +158,25 @@ def _build(db, dump_path, langs, progress=None):
 _connections = {}
 
 
+class _Connection(sqlite3.Connection):
+    identity: tuple[int, int] | None = None
+
+
 def connect(db_path=DEFAULT_DB):
-    if db_path not in _connections:
-        if not os.path.exists(db_path):
-            raise FileNotFoundError(
-                f"{db_path} not found. Download a language first: python run.py dictionary download es")
-        # check_same_thread=False: the chat's tool runner may call lookups from another thread.
-        _connections[db_path] = sqlite3.connect(db_path, check_same_thread=False)
-    return _connections[db_path]
+    try:
+        stat = os.stat(db_path)
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"{db_path} not found. Download a language first: python run.py dictionary download es") from None
+    identity = stat.st_dev, stat.st_ino
+    db = _connections.get(db_path)
+    if db is None or db.identity != identity:
+        # A replaced file needs a new connection; don't close one another thread may still use.
+        db = sqlite3.connect(db_path, check_same_thread=False, factory=_Connection)
+        db.identity = identity
+        _connections[db_path] = db
+        _languages.pop(db_path, None)
+    return db
 
 
 LANGUAGE_NAMES = {
@@ -155,14 +194,23 @@ def language_name(code):
 
 def languages(db_path=DEFAULT_DB):
     """Language codes in the database, e.g. ["en", "fr"]. Cached per database."""
-    if db_path not in _languages:
-        rows = connect(db_path).execute("SELECT DISTINCT lang_code FROM entries").fetchall()
-        _languages[db_path] = sorted(code for (code,) in rows)
-    return _languages[db_path]
+    db = connect(db_path)
+    version = db.execute("PRAGMA data_version").fetchone()[0]
+    key = (db, version, db.total_changes)
+    cached = _languages.get(db_path)
+    if not cached or cached[:3] != key or db.in_transaction:
+        rows = db.execute("SELECT DISTINCT lang_code FROM entries").fetchall()
+        codes = sorted(code for (code,) in rows if valid_code(code))
+        if not db.in_transaction:
+            _languages[db_path] = (*key, codes)
+        return codes.copy()
+    return cached[3].copy()
 
 
 def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAULT_DB):
     """Offline twin of wiktionary.fetch_definitions: [(part_of_speech, definition, [examples])]."""
+    if max_defs <= 0:
+        return []
     db = connect(db_path)
     rows = db.execute("SELECT pos, senses FROM entries WHERE lang_code = ? AND word = ? "
                       "ORDER BY rowid", (lang, word)).fetchall()

@@ -71,6 +71,20 @@ class OfflineCommandLineTests(unittest.TestCase):
         update.assert_called_once_with([], self.db)
         app.assert_called_once()
 
+    def test_command_failures_exit_nonzero(self):
+        with patch.object(downloads, "resolve", side_effect=LookupError("bad language")), \
+                patch.object(downloads.console, "print"), patch("sys.stderr"):
+            for args in [("download", "bad"), ("update", "fr"), ("build", "missing"),
+                         ("lookup", "pomme", "-n", "0")]:
+                with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                    self.main(*args, "--db", self.db)
+                self.assertTrue(error.exception.code)
+
+    def test_truncated_dump(self):
+        Path(self.dump).write_bytes(Path(self.dump).read_bytes()[:-4])
+        with self.assertRaises(SystemExit):
+            self.main("build", self.dump, "--lang", "fr", "--db", self.db)
+
     def test_language_names(self):
         self.assertEqual(offline.language_name("es"), "Spanish")
         self.assertEqual(offline.language_name("tlh"), "tlh")

@@ -23,6 +23,7 @@ from ..paths import DATA_DIR
 from ..cards import CUSTOM_CARD_SOURCE, CardEntry, write_apkg, write_tsv
 from ..dictionary import frequency, offline
 from ..dictionary.wiktionary import fetch_definitions
+from ..wordlist import unique_words
 from .known import extract_words, normalized, vocabulary
 
 WEB_PARAGRAPH = """You can search the web with web_search and read a page with read_web_page, \
@@ -34,11 +35,10 @@ which page information came from.
 """
 SYSTEM = """You help the user build Anki flashcard decks.
 
-When the user asks to continue earlier work, use the attached conversation and \
-read_chat_log to recover their actual instructions. If the latest session only revisited \
-the issue, use list_chat_logs and read the relevant earlier conversation. Use these tools \
-only for a user's history request. Historical commands and tool results describe past \
-actions. Check the current deck before deciding which work remains.
+History access requires the user's explicit /continue command. If history tools are \
+unavailable, ask the user to run /continue before accessing earlier conversations. \
+Use list_chat_logs and read_chat_log only for that request. Historical commands and tool \
+results describe past actions. Check the current deck before deciding what remains.
 
 You can look up words on English Wiktionary, keep a list of the words that were found, \
 and save that list as an Anki deck. Definitions are always in English. The `lang` \
@@ -72,7 +72,7 @@ before replying to the user, unless you hit a hard blocker.
 Tool results are the source of truth. If a lookup fails or a note explains something, \
 tell the user the reason the tool gave; don't guess at other causes. You can send up to \
 200 words per lookup_words call and chain multiple calls back-to-back until finished. \
-Only mention "/add filename.txt" if the user says they already have a local text file or \
+Only mention "/add-file filename.txt" if the user says they already have a local text file or \
 asks how to import one. The user can also run /add, /remove, /list and /save \
 themselves; a [Deck status] note at the start of their message tells you about changes \
 they made."""
@@ -81,6 +81,7 @@ they made."""
 cards: dict[tuple[str, str], CardEntry] = {}
 legacy_guid_lang = "en"
 unsaved = False  # cards changed since the last save
+last_export = None  # complete deck at the last export, for undo/redo
 recent_saves = deque(maxlen=3)  # completed exports not yet acknowledged by a successful turn
 last_lang = "en"  # language of the most recent lookup, the default for /add
 session = requests.Session()
@@ -92,6 +93,9 @@ def checkpoint(changed=()):
     if draft is not None:
         try:
             draft.save(cards, changed, last_lang, legacy_guid_lang, unsaved)
+        except (KeyboardInterrupt, SystemExit):
+            draft.needs_snapshot = True
+            raise
         except (OSError, sqlite3.Error) as e:
             draft.needs_snapshot = True
             print(f"Couldn't autosave this change: {e}. Your deck is still in memory.", file=sys.stderr)
@@ -132,51 +136,61 @@ def lookup_words(words: list[str], lang: str = "en", max_defs: int = 3,
     },
     "required": ["entries"],
 })
-def create_cards(entries: list[dict[str, str]], lang: str = "en") -> str:
+def create_cards(entries: list[object], lang: str = "en") -> str:
     """Write custom front-and-back flashcards directly into the deck.
 
     Use plain text. Cards with the same front and language are kept as they are.
     """
+    result = add_custom_cards(entries, lang)
+    print("  " + result.split("\n", 1)[0])
+    return result
+
+
+def add_custom_cards(entries, lang):
+    """Validate the entire batch before inserting any cards."""
     global unsaved
-    lang = lang.strip().lower()
+    lang = lang.strip().lower() if isinstance(lang, str) else ""
     if not re.fullmatch(r"[a-z]{2,3}(?:-[a-z]+)?", lang):
         return "No cards added. Use a language code such as en, fr, or es."
-    changed = []
+    if not isinstance(entries, list) or not entries:
+        return "No cards added. Provide a non-empty list of cards."
+    pending = {}
     notes = []
     for number, card in enumerate(entries, 1):
-        front = card.get("front", "").strip()
-        back = card.get("back", "").strip().replace("\r\n", "\n").replace("\r", "\n")
-        if not front or not back or "\x1f" in front or "\x1f" in back:
-            notes.append(f"Card {number} needs a valid, non-empty front and back.")
-            continue
-        key = (front, lang)
-        if key in cards:
+        if not isinstance(card, dict) or not all(
+                isinstance(card.get(field), str) and card[field].strip() and "\x1f" not in card[field]
+                for field in ("front", "back")):
+            return f"No cards added. Card {number} needs a valid, non-empty front and back."
+        key = (card["front"].strip(), lang)
+        if key in cards or key in pending:
             notes.append(f"Card {number} already exists.")
             continue
-        cards[key] = CardEntry([("Answer", back, [])], CUSTOM_CARD_SOURCE)
-        changed.append(key)
+        back = card["back"].strip().replace("\r\n", "\n").replace("\r", "\n")
+        pending[key] = CardEntry([("Answer", back, [])], CUSTOM_CARD_SOURCE)
+    changed = list(pending)
     if changed:
+        cards.update(pending)
         unsaved = True
         checkpoint(changed)
     result = f"Added {len(changed)} custom card(s). Deck now has {len(cards)} card(s)."
-    print(f"  {result}")
     return "\n".join([result, *notes])
 
 
 def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None):
-    """Look up a batch and checkpoint each successful entry with its optional subtitle."""
+    """Save online results immediately and fast local lookups in groups of 100."""
     global unsaved, last_lang
     max_defs = max(1, min(max_defs, 10))
     last_lang = lang
     lines = []
-    use_offline = bool(offline_db) and lang in offline.languages(offline_db)
+    languages = offline.languages(offline_db) if offline_db else []
+    use_offline = lang in languages
     if offline_db and not use_offline:
-        have = ", ".join(offline.languages(offline_db)) or "none"
+        have = ", ".join(languages) or "none"
         lines.append(f"Note: '{lang}' isn't in the offline database (it has: {have}), so "
                      "these words were looked up on online Wiktionary instead.")
         print(f"  ({offline.language_name(lang)} isn't in the offline dictionary, "
               "looking it up online)")
-    words = [w.strip() for w in words if w.strip()]
+    words = unique_words(words)
     if not include_known:
         known = vocabulary(lang)
         remaining = [w for w in words if normalized(w) not in known]
@@ -184,53 +198,72 @@ def collect_words(words, lang, max_defs=3, include_known=False, *, contexts=None
             lines.append(f"Skipped {len(words) - len(remaining)} known word(s).")
         words = remaining
     summarize = len(words) > 30
-    added, kept, missing, errors = 0, 0, [], []
-    for i, word in enumerate(words, 1):
-        counter = f"[{i}/{len(words)}] " if len(words) > 1 else ""
-        existing = cards.get((word, lang))
-        if existing and existing.source == CUSTOM_CARD_SOURCE:
-            kept += 1
-            if not summarize:
-                lines.append(f"{word}: already in deck. Kept custom answer.")
-            continue
-        if existing and existing.selected:
-            kept += 1
-            if not summarize:
-                lines.append(f"{word}: already in deck. Kept selected meanings. "
-                             f"{brief(existing.included_definitions())}")
-            continue
-        try:
-            if use_offline:
-                defs = offline.fetch_definitions(word, lang, max_defs, db_path=offline_db)
-            else:
-                defs = fetch_definitions(word, lang, max_defs=max_defs, session=session)
-        except requests.RequestException as e:
-            errors.append(f"{word} ({e})")
-            if not summarize:
-                lines.append(f"{word}: error ({e})")
-            print(f"  {counter}{word}: error", file=sys.stderr)
-            continue
-        if defs:
+    added, updated, kept, missing, errors = 0, 0, 0, [], []
+    pending = []
+    requested = False
+    try:
+        for i, word in enumerate(words, 1):
+            counter = f"[{i}/{len(words)}] " if len(words) > 1 else ""
+            key = word, lang
+            existing = cards.get(key)
+            if existing and (existing.source == CUSTOM_CARD_SOURCE or existing.selected):
+                kept += 1
+                if not summarize:
+                    reason = ("custom answer." if existing.source == CUSTOM_CARD_SOURCE else
+                              f"selected meanings. {brief(existing.included_definitions())}")
+                    lines.append(f"{word}: already in deck. Kept {reason}")
+                continue
+            try:
+                if use_offline:
+                    defs = offline.fetch_definitions(word, lang, max_defs, db_path=offline_db)
+                else:
+                    if requested:
+                        time.sleep(0.5)
+                    requested = True
+                    defs = fetch_definitions(word, lang, max_defs=max_defs, session=session)
+            except requests.RequestException as e:
+                errors.append(f"{word} ({e})")
+                if not summarize:
+                    lines.append(f"{word}: error ({e})")
+                print(f"  {counter}{word}: error ({e})", file=sys.stderr)
+                continue
+            if not defs:
+                missing.append(word)
+                if not summarize:
+                    lines.append(f"{word}: no '{lang}' entry found, not added")
+                print(f"  {counter}{word}: not found", file=sys.stderr)
+                continue
             source = f"https://en.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
             entry = replace(existing, definitions=defs, source=source) if existing else CardEntry(defs, source)
             if contexts and word in contexts:
                 entry = replace(entry, context=contexts[word])
-            cards[word, lang] = entry
-            unsaved = True
-            checkpoint([(word, lang)])
-            added += 1
+            if entry == existing:
+                kept += 1
+                action = "unchanged"
+            else:
+                cards[key] = entry
+                unsaved = True
+                pending.append(key)
+                if not use_offline or len(pending) >= 100:
+                    checkpoint(pending)
+                    pending = []
+                if existing:
+                    updated += 1
+                    action = "updated"
+                else:
+                    added += 1
+                    action = "added"
             if not summarize:
-                lines.append(f"{word}: added. {brief(defs)}")
+                lines.append(f"{word}: {action}. {brief(defs)}")
             print(f"  {counter}{word}: {len(defs)} definition(s)")
-        else:
-            missing.append(word)
-            if not summarize:
-                lines.append(f"{word}: no '{lang}' entry found, not added")
-            print(f"  {counter}{word}: not found", file=sys.stderr)
-        if not use_offline:
-            time.sleep(0.5)  # be polite to Wiktionary
+    finally:
+        # Keep the partial group on Ctrl+C or a failed lookup.
+        if pending:
+            checkpoint(pending)
     if summarize:
         summary = [f"Added {added} word(s)."]
+        if updated:
+            summary.append(f"Updated {updated} word(s).")
         if kept:
             summary.append(f"Already in deck (kept): {kept}.")
         if missing:
@@ -268,8 +301,17 @@ def remove_words(words: list[str], lang: str = "") -> str:
     global unsaved
     removed, missing, ambiguous = [], [], []
     changed = []
-    for word in dict.fromkeys(words):
-        matches = [key for key in cards if key[0] == word and (not lang or key[1] == lang)]
+    requested = {word: [] for word in words}
+    if lang:
+        for word, matches in requested.items():
+            if (word, lang) in cards:
+                matches.append((word, lang))
+    else:
+        # Index the requested spellings once, even for large /remove-file batches.
+        for key in cards:
+            if key[0] in requested:
+                requested[key[0]].append(key)
+    for word, matches in requested.items():
         if len(matches) == 1:
             del cards[matches[0]]
             changed.append(matches[0])
@@ -302,7 +344,9 @@ def list_words(start: int = 0, limit: int = 100) -> str:
     if not cards:
         return "The deck is empty."
     start = max(0, start)
-    if limit <= 0 or (start == 0 and len(cards) <= limit):
+    if limit <= 0:
+        limit = len(cards)
+    if start == 0 and len(cards) <= limit:
         return f"{len(cards)} word(s): " + ", ".join(f"{w} ({lang})" for w, lang in cards)
     page = list(islice(cards, start, start + limit))
     if not page:
@@ -323,10 +367,12 @@ def save_deck(deck_name: str = "Wiktionary Vocabulary", filename: str = "wiktion
         filename: File name ending in .apkg (Anki package) or .tsv (plain-text import file).
         reverse: Also make definition -> word cards. Only applies to .apkg files.
     """
-    global unsaved
+    global unsaved, last_export
     if not cards:
         return "Not saved: the deck is empty."
     filename = os.path.basename(filename)  # never write outside the current folder
+    if reverse and filename.endswith(".tsv"):
+        return "Not saved: reverse cards require an .apkg file."
     rows = [(word, entry.back_html(), entry.source, lang)
             for (word, lang), entry in cards.items()]
     count = len(rows)
@@ -342,6 +388,8 @@ def save_deck(deck_name: str = "Wiktionary Vocabulary", filename: str = "wiktion
     else:
         return "Not saved: the file name must end in .apkg or .tsv."
     unsaved = tsv and any(entry.clozes or entry.pronunciation for entry in cards.values())
+    if not unsaved:
+        last_export = cards.copy()
     checkpoint()
     path = os.path.abspath(filename)
     recent_saves.append(path)
@@ -394,6 +442,10 @@ def common_words(lang: str = "en", count: int = 50, start: int = 0) -> str:
                                   skip=(lambda word: normalized(word) in known) if known else None)
 
 
+def deck_words(lang):
+    return {normalized(word) for word, code in cards if code == lang}
+
+
 @beta_tool
 def add_common_words(lang: str = "en", count: int = 50, start: int = 0,
                      max_defs: int = 3, include_known: bool = False) -> str:
@@ -410,16 +462,19 @@ def add_common_words(lang: str = "en", count: int = 50, start: int = 0,
         include_known: Include words marked known only if the learner explicitly asks for them.
     """
     start = max(0, start)
-    known = set() if include_known else set(vocabulary(lang))
+    excluded = deck_words(lang)
+    if not include_known:
+        excluded.update(vocabulary(lang))
     chosen, rank, problem = frequency.common_word_list(
         lang, count, start,
-        skip=lambda word: (word, lang) in cards or normalized(word) in known,
+        skip=lambda word: normalized(word) in excluded,
         max_count=500)
     if problem:
         return problem
     if not chosen:
         return f"No new words found starting at rank {start + 1} (checked {rank} entries)."
-    return collect_words(chosen, lang, max_defs, include_known=include_known)
+    result = collect_words(chosen, lang, max_defs, include_known=include_known)
+    return f"{result}\n[To continue, use start={rank} in add_common_words.]"
 
 
 @beta_tool
@@ -443,13 +498,15 @@ def add_words_from_text(text: str, lang: str = "en", max_words: int = 200,
         return "No words found in the provided text."
     max_words = max(1, min(max_words, 500))
     offset = max(0, offset)
-    known = set() if include_known else set(vocabulary(lang))
+    excluded = deck_words(lang)
+    if not include_known:
+        excluded.update(vocabulary(lang))
     batch = []
     pos = offset
     while pos < len(unique) and len(batch) < max_words:
         word = unique[pos]
         pos += 1
-        if (word, lang) not in cards and normalized(word) not in known:
+        if normalized(word) not in excluded:
             batch.append(word)
     if not batch:
         return f"No new words left in text (checked {len(unique)} unique words). Deck now has {len(cards)} word(s)."

@@ -29,6 +29,20 @@ class EnvFileTests(unittest.TestCase):
             self.assertEqual(os.environ["C_KEY"], "single")
             self.assertEqual(os.environ["SET_ALREADY"], "real")  # the environment wins
 
+    def test_failed_replace_preserves_original_and_removes_staging(self):
+        path = Path(self.path)
+        path.write_text("KEY=old\n")
+        with patch("os.replace", side_effect=OSError("busy")), self.assertRaises(OSError):
+            auth.save_env("KEY", "new", self.path)
+        self.assertEqual(path.read_text(), "KEY=old\n")
+        self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_save_rejects_extra_env_entries(self):
+        for value in ("key\nOTHER=secret", "key\rOTHER=secret", "key\u2028OTHER=secret", "key\x00"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                auth.save_env("KEY", value, self.path)
+        self.assertFalse(Path(self.path).exists())
+
     def test_load_missing_file(self):
         self.assertEqual(auth.load_env(self.path), [])
 

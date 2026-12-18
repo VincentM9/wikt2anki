@@ -28,24 +28,31 @@ def prepare_default_db(db_path, input_file=None):
     if os.path.exists(DEFAULT_DB) or not old_db.is_file():
         return
     os.makedirs(DATA_DIR, exist_ok=True)
-    # Serialize first-time migrations, including the check before publishing.
-    # A second connection reads the committed snapshot while the first holds the write lock.
+    # SQLite's backup API reads a committed snapshot, including WAL entries.
+    # Publish complete files without replacing a concurrent build or migration.
     uri = old_db.resolve().as_uri() + "?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=60)) as lock:
-        lock.execute("BEGIN IMMEDIATE")
-        if os.path.exists(DEFAULT_DB):
+    with tempfile.TemporaryDirectory(dir=DATA_DIR) as stage:
+        snapshot = Path(stage, "wiktionary.db")
+        with closing(sqlite3.connect(uri, uri=True, timeout=60)) as source, \
+                closing(sqlite3.connect(snapshot)) as target:
+            source.backup(target)
+        try:
+            os.link(snapshot, DEFAULT_DB)
+        except FileExistsError:
             return
-        with tempfile.TemporaryDirectory(dir=DATA_DIR) as stage:
-            snapshot = Path(stage, "wiktionary.db")
-            with closing(sqlite3.connect(uri, uri=True)) as source, \
-                    closing(sqlite3.connect(snapshot)) as target:
-                source.backup(target)
-            protected = Path(input_file).resolve() if input_file else None
-            for dump in old_db.parent.glob("kaikki.org-dictionary-*.jsonl*"):
-                dest = Path(DATA_DIR, dump.name)
-                if dump.name.endswith((".jsonl", ".jsonl.gz")) and dump.resolve() != protected \
-                        and not dest.exists():
-                    shutil.move(str(dump), str(dest))
-            os.replace(snapshot, DEFAULT_DB)
+        protected = Path(input_file).resolve() if input_file else None
+        for dump in old_db.parent.glob("kaikki.org-dictionary-*.jsonl*"):
+            dest = Path(DATA_DIR, dump.name)
+            if (not dump.name.endswith((".jsonl", ".jsonl.gz")) or dump.is_symlink()
+                    or not dump.is_file() or dump.resolve() == protected or dest.exists()):
+                continue
+            staged = Path(stage, dump.name)
+            try:
+                shutil.copy2(dump, staged)
+                os.link(staged, dest)
+            except FileExistsError:
+                continue
+            except OSError as error:
+                print(f"Couldn't copy {dump}: {error}", file=sys.stderr)
     print(f"Copied the legacy dictionary to {DEFAULT_DB}. The original is at {old_db}.",
           file=sys.stderr)

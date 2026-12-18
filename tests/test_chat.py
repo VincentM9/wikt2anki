@@ -168,13 +168,13 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(client.get.call_args.args[0], "/key")
         client.models.list.assert_not_called()
 
-    def test_check_key_unreachable_exits(self):
+    def test_check_key_unreachable_reports_connection_error(self):
         client = Mock(api_key="local", base_url="http://localhost:11434/v1/")
         client.models.list.side_effect = connection_error(openai)
-        with self.assertRaisesRegex(SystemExit, "ollama serve"):
+        with self.assertRaisesRegex(RuntimeError, "ollama serve"):
             providers.check_key(openai, client)
         client.api_key = "sk-x"
-        with self.assertRaisesRegex(SystemExit, "internet connection"):
+        with self.assertRaisesRegex(RuntimeError, "internet connection"):
             providers.check_key(openai, client)
 
 
@@ -577,14 +577,20 @@ class DeckToolTests(unittest.TestCase):
         dictionary = tools.CardEntry([("Interjection", "hello", [])], "dictionary")
         tools.cards["hola", "es"] = dictionary
         with patch.object(tools, "checkpoint") as checkpoint, patch("builtins.print"):
+            invalid = tools.create_cards.call({"lang": "ES", "entries": [
+                {"front": "x", "back": "valid"},
+                {"front": " ", "back": "missing front"},
+            ]})
+            self.assertIn("Card 2 needs", invalid)
+            self.assertEqual(tools.cards, {("hola", "es"): dictionary})
+            checkpoint.assert_not_called()
             result = tools.create_cards.call({"lang": "ES", "entries": [
                 {"front": "hola", "back": "overwrite"},
-                {"front": " ", "back": "missing front"},
                 {"front": "x", "back": "A < B"},
                 {"front": "x", "back": "duplicate"},
             ]})
         self.assertIn("Added 1 custom card(s)", result)
-        self.assertIn("Card 2 needs", result)
+
         self.assertEqual(result.count("already exists"), 2)
         self.assertTrue(tools.unsaved)
         self.assertIs(tools.cards["hola", "es"], dictionary)
@@ -672,14 +678,15 @@ class AutoContinueAndBulkToolTests(unittest.TestCase):
     def test_needs_continuation_distinguishes_pauses_from_completion(self):
         pauses = [
             "Added 40 words. Do you want me to continue?",
-            "Want me to add more thematic cards to expand the deck?",
-            "Say the word and I'll keep going.",
-            "If you want them mined, I can continue.",
             "Should I proceed with the next batch?",
-            "Do you want me to go ahead now?",
             "Ready for the next batch?",
         ]
         done_or_clarify = [
+            "Want me to add more thematic cards to expand the deck?",
+            "Say the word and I'll keep going.",
+            "If you want them mined, I can continue.",
+            "Do you want me to go ahead now?",
+            "I can't reach that site. Should I proceed with the next batch?",
             "Your deck is empty.",
             "Done! Deck now has 50 words. Tell me if you want it saved.",
             "Which language do you want?",
@@ -712,8 +719,8 @@ class AutoContinueAndBulkToolTests(unittest.TestCase):
         # If a nudge yields no tool calls, it stops immediately instead of looping forever.
         client.chat.completions.create.reset_mock()
         client.chat.completions.create.side_effect = [
-            msg("I can't reach that site. Should I proceed with the next batch?"),
-            msg("Still blocked. Want me to continue?"),
+            msg("Should I proceed with the next batch?"),
+            msg("Ready for the next batch?"),
         ]
         stalled = [{"role": "user", "content": "mine site"}]
         with patch("builtins.print"):
@@ -822,7 +829,7 @@ class AutoContinueAndBulkToolTests(unittest.TestCase):
                             break
                         offset = int(res.split("offset=")[1].split()[0])
                 self.assertEqual([w for w, _ in tools.cards],
-                                 ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"])
+                                 ["Alpha", "beta", "gamma", "Delta", "epsilon", "zeta", "eta"])
 
 
 if __name__ == "__main__":

@@ -144,10 +144,53 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("Not found: broken", output)
         self.assertIn("hello", Path("out.tsv").read_text(encoding="utf-8"))
 
+    def test_exports_never_overwrite_input_files(self):
+        for option in ("--out", "--tsv"):
+            for source in ("--file", "--offline"):
+                with self.subTest(option=option, source=source), patch("sys.stderr"), \
+                        patch.object(deck.offline, "fetch_definitions", return_value=[("Noun", "dog", [])]):
+                    path = Path("input")
+                    path.write_text("perro\n", encoding="utf-8")
+                    with self.assertRaises(SystemExit) as error:
+                        self.run_main("hola", source, str(path), option, str(path.absolute()))
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertEqual(path.read_text(encoding="utf-8"), "perro\n")
+
+    def test_clean_word_lists_and_arguments_before_deduplication(self):
+        Path("words.txt").write_text("\ufeffperro\n  # ignore\n hola \nperro\n", encoding="utf-8")
+        fetch, _ = self.run_main("  hola ", " ", "-f", "words.txt", "--tsv", "out.tsv")
+        self.assertEqual([c.args[0] for c in fetch.call_args_list], ["hola", "perro"])
+
+    def test_request_delay_is_between_attempts_even_after_errors(self):
+        events = []
+        def lookup(word, *args):
+            events.append(word)
+            if word == "bad":
+                raise requests.Timeout()
+            return [("Noun", "a meaning", [])]
+
+        with patch("sys.argv", ["deck", "bad", "ok", "last", "--delay", "1", "--tsv", "out.tsv"]), \
+                patch.object(deck, "fetch_definitions", side_effect=lookup), \
+                patch("time.sleep", side_effect=events.append), patch("builtins.print"):
+            deck.main()
+        self.assertEqual(events, ["bad", 1, "ok", 1, "last"])
+
     def test_nothing_found_exits(self):
         with self.assertRaises(SystemExit) as stop:
             self.run_main("nope")
         self.assertEqual(stop.exception.code, "No cards made.")
+
+    def test_reverse_counts_both_directions(self):
+        _, output = self.run_main("hola", "--reverse")
+        self.assertIn("Wrote 2 cards", output)
+
+    def test_invalid_options_and_paths_exit_cleanly(self):
+        for options in (("--reverse", "--tsv", "out.tsv"), ("-o", "out.apkg", "--tsv", "out.tsv"),
+                        ("-n", "0"), ("-n", "-1"),
+                        ("--delay", "nan"), ("--delay", "-1"), ("-f", "missing.txt"),
+                        ("--tsv", "missing/out.tsv"), ("--out", "missing/out.apkg")):
+            with self.subTest(options=options), patch("sys.stderr"), self.assertRaises(SystemExit):
+                self.run_main("hola", *options)
 
     def test_usage_errors(self):
         with patch("sys.stderr"):

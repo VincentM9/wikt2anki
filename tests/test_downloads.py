@@ -149,14 +149,14 @@ class LanguageDataTests(unittest.TestCase):
         self.assertIn("✓ Galician (gl) installed", self.said())
         self.assertEqual(downloads.resolve("gl", self.db), ("gl", "Galician"))
 
-    def test_existing_file_with_same_size_is_adopted_instead_of_downloaded(self):
+    def test_same_size_does_not_prove_freshness(self):
         body = kaikki_file(self.root / "kaikki.org-dictionary-French.jsonl.gz", lang="fr")
         offline.build(str(self.root / "kaikki.org-dictionary-French.jsonl.gz"), self.db, ["fr"],
                       progress=lambda *a: None)
         self.assertIsNone(downloads.installed(self.db)["fr"]["remote_modified"])
         self.kaikki.publish("French", body, datetime(2026, 10, 30, tzinfo=timezone.utc))
-        self.assertEqual(downloads.check(self.db)[0][4], "current")
-        self.assertIsNotNone(downloads.installed(self.db)["fr"]["remote_modified"])
+        self.assertEqual(downloads.check(self.db)[0][4], "unknown")
+        self.assertIsNone(downloads.installed(self.db)["fr"]["remote_modified"])
         self.assertEqual(self.kaikki.downloads, [])
 
     def test_unknown_date_is_updated(self):
@@ -177,6 +177,57 @@ class LanguageDataTests(unittest.TestCase):
         self.assertIn("It keeps its old data", self.said())
         self.assertEqual(len(offline.fetch_definitions("hola", "es", db_path=self.db)), 1)
         self.assertFalse(list(self.root.glob("kaikki*")))
+
+    def test_install_rollback_and_private_staging(self):
+        archive = self.root / "kaikki.org-dictionary-Spanish.jsonl.gz"
+        archive.write_bytes(b"mine")
+        src = self.root / "src.gz"
+        self.kaikki.publish("Spanish", kaikki_file(src), datetime.now(timezone.utc))
+        downloads.install("es", "Spanish", self.db)
+        self.kaikki.publish("Spanish", kaikki_file(src, words=("nuevo",)), datetime.now(timezone.utc))
+        with patch.object(downloads, "record", side_effect=OSError("full")), self.assertRaises(OSError):
+            downloads.install("es", "Spanish", self.db)
+        self.assertTrue(offline.fetch_definitions("hola", "es", db_path=self.db))
+        self.assertEqual(archive.read_bytes(), b"mine")
+        offline.build(str(src), self.db, ["es"], progress=lambda *a: None)
+        self.assertIsNone(downloads.installed(self.db)["es"]["remote_modified"])
+
+    def test_manual_rebuild_invalidates_metadata(self):
+        src = self.root / "src.gz"
+        self.kaikki.publish("Spanish", kaikki_file(src), datetime.now(timezone.utc))
+        downloads.install("es", "Spanish", self.db)
+        offline.build(str(src), self.db, progress=lambda *a: None)
+        self.assertIsNone(downloads.installed(self.db)["es"]["remote_modified"])
+
+    def test_update_only_checks_requested_language_once(self):
+        for code, name in [("es", "Spanish"), ("fr", "French")]:
+            self.kaikki.publish(name, kaikki_file(self.root / "src.gz", code), datetime.now(timezone.utc))
+            downloads.install(code, name, self.db)
+        with patch.object(downloads, "remote_info", wraps=downloads.remote_info) as head:
+            downloads.update_languages(["fr", "French"], self.db)
+            head.assert_called_once_with("French")
+        with patch.object(downloads, "remote_info", return_value={"modified": None, "size": 1}):
+            self.assertEqual(downloads.check(self.db)[0][4], "unknown")
+
+    def test_short_download_not_published(self):
+        self.kaikki.files["url"] = (b"short", None)
+        with self.assertRaises(ValueError):
+            downloads.download("url", str(self.root / "file"), 10)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_download_preserves_unrelated_part_file(self):
+        part = self.root / "file.part"
+        part.write_bytes(b"mine")
+        self.kaikki.files["url"] = (b"new", None)
+        downloads.download("url", str(self.root / "file"), 3)
+        self.assertEqual(part.read_bytes(), b"mine")
+
+    def test_bad_headers_do_not_abort_batch(self):
+        with patch.object(self.kaikki, "head", return_value=FakeReply(headers={
+                "Last-Modified": "not a date", "Content-Length": "bad"})):
+            info = downloads.remote_info("Spanish")
+            self.assertIsNone(info["modified"])
+            self.assertEqual(info["size"], 0)
 
     def test_when(self):
         self.assertEqual(downloads.when(None), "unknown")

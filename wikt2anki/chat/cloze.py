@@ -29,7 +29,8 @@ def add_cloze(key):
             return False
         sentence = examples[chosen]
         target = input(f"Exact text to hide [default: {key[0]}]: ").strip() or key[0]
-        spans = [Cloze(sentence, m.start(), m.end()) for m in re.finditer(re.escape(target), sentence)]
+        spans = [Cloze(sentence, m.start(), m.start() + len(target))
+                 for m in re.finditer(f"(?={re.escape(target)})", sentence)]
         if not spans:
             print(f"{target!r} does not occur in this sentence.")
             return False

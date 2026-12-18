@@ -24,7 +24,16 @@ def main(argv=None):
         print(__doc__.strip(), file=sys.stderr)
         return 0 if command in (None, "-h", "--help", "help") else 2
     sys.argv = [f"run.py {command}", *argv[1:]]  # so --help shows how to run it
-    importlib.import_module(COMMANDS[command]).main()
+    module = importlib.import_module(COMMANDS[command])
+    if command == "dictionary":
+        from .app_update import exit_on_failure
+        token = exit_on_failure.set(True)
+        try:
+            module.main()
+        finally:
+            exit_on_failure.reset(token)
+    else:
+        module.main()
     return 0
 
 

@@ -32,6 +32,13 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNotNone(match, f"no {key} list in the matrix")
         return [item.strip().strip('"') for item in match.group(1).split(",")]
 
+    def test_bootstrap_uses_pins_and_ci_changes_content(self):
+        for line in (ROOT / "requirements.txt").read_text().splitlines():
+            if line and not line.startswith("#"):
+                with self.subTest(line=line):
+                    self.assertRegex(line, r"^[\w.-]+==\d")
+        self.assertIn(">> requirements.txt", WORKFLOW)
+
     def test_runs_on_every_system(self):
         self.assertEqual(sorted(self.matrix("os")),
                          ["macos-latest", "ubuntu-latest", "windows-latest"])

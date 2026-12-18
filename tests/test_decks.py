@@ -299,7 +299,9 @@ class ChatUsabilityTests(OfflineDB, unittest.TestCase):
         self.assertEqual(commands.split_command_words("hola gracias hola"), (None, ["hola", "gracias"]))
         words = self.root / "list.txt"
         words.write_text("# greetings\nhola\n\ngracias\n", encoding="utf-8")
-        self.assertEqual(commands.split_command_words(f"fr: {words}"), ("fr", ["hola", "gracias"]))
+        self.assertEqual(commands.split_command_words(f"fr: {words}"), ("fr", [str(words)]))
+        self.assertEqual(commands.split_command_words(f"fr: {words}", allow_file=True),
+                         ("fr", ["hola", "gracias"]))
 
     def test_commands_change_deck_without_ai_and_ai_is_told(self):
         seen = []

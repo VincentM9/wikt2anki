@@ -32,6 +32,17 @@ class StudyFeaturesTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
+    def test_tokens_keep_first_spelling_and_marks(self):
+        self.assertEqual(known.extract_words("Straße STRASSE İpek नमस्ते 猫が好き"),
+                         ["Straße", "İpek", "नमस्ते", "猫", "が", "好", "き"])
+
+    def test_overlapping_cloze(self):
+        key = ("ana", "en")
+        tools.cards[key] = tools.CardEntry([("Noun", "fruit", ["banana"])], "")
+        with patch("builtins.input", side_effect=["1", "", "2"]):
+            self.assertTrue(commands.run_command("/cloze en: ana"))
+        self.assertEqual(tools.cards[key].clozes[0].start, 3)
+
     def test_subtitles_known_words_cloze_and_resume(self):
         self.root.joinpath("test.srt").write_bytes(
             "1\r\n00:00:02,500 --> 00:00:04,000\r\n<i>Pan</i> y café, café.\r\n"
@@ -49,7 +60,7 @@ class StudyFeaturesTests(unittest.TestCase):
             lookup.assert_not_called()
             with patch("builtins.input", return_value=""):
                 commands.run_command("/mine en: test.srt")
-            self.assertIn("1. pan (×2)", str(printed.call_args_list))
+            self.assertIn("1. Pan (×2)", str(printed.call_args_list))
             with patch("builtins.input", return_value="1"):
                 self.assertTrue(commands.run_command("/mine es: test.srt"))
             out = str(printed.call_args_list)

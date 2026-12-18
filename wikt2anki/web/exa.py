@@ -39,24 +39,41 @@ def exa_call(tool, arguments, timeout=30):
     payloads = [line[5:].strip() for line in raw.splitlines() if line.startswith("data:")]
     try:
         message = json.loads(payloads[-1] if payloads else raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise WebError("unavailable", "Exa sent a reply that isn't JSON") from None
+    malformed = WebError("unavailable", "Exa sent a malformed reply")
+    if not isinstance(message, dict):
+        raise malformed
     if "error" in message:
         error = message["error"]
+        if not isinstance(error, dict):
+            raise malformed
         raise _exa_error(str(error.get("message", error)), error.get("code"))
-    result = message.get("result") or {}
-    text = "\n".join(c.get("text", "") for c in result.get("content", [])
-                     if c.get("type") == "text")
+    result = message.get("result")
+    if not isinstance(result, dict) or not isinstance(result.get("content"), list):
+        raise malformed
+    parts = []
+    for item in result["content"]:
+        if not isinstance(item, dict) or not isinstance(item.get("type"), str):
+            raise malformed
+        if item["type"] == "text":
+            if not isinstance(item.get("text"), str):
+                raise malformed
+            parts.append(item["text"])
+    if not parts or not isinstance(result.get("isError", False), bool):
+        raise malformed
+    text = "\n".join(parts)
     if result.get("isError"):
         raise _exa_error(text)
     return text
 
 
-def parse_results(text):
+def parse_results(text, *, single_page=False):
     """Split Exa's "Title: / URL: / Published: / Author:" blocks into dicts with those
     keys (lowercase, None when missing) plus "text"."""
     results = []
-    for block in re.split(r"\n(?=Title: )", "\n" + text.strip()):
+    blocks = [text] if single_page else re.split(r"\n(?=Title: )", "\n" + text.strip())
+    for block in blocks:
         block = block.strip()
         if not block.startswith("Title:"):
             continue
