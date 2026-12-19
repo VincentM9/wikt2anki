@@ -7,6 +7,7 @@ from pathlib import Path
 
 from anthropic import beta_tool
 
+from .. import ui
 from . import transcript
 
 PAGE = 6000
@@ -146,12 +147,11 @@ class ChatHistory:
             return True
         # An unfamiliar phrasing can reach the model before the local shortcut recognizes it.
         # Confirm access before releasing an unselected transcript to the provider.
-        if sys.stdin.isatty() and sys.stdout.isatty():
-            try:
-                answer = input("Allow the model to read earlier chat logs this session? [y/N] ")
-                self.allow_browsing = answer.strip().lower() in ("y", "yes")
-            except (KeyboardInterrupt, EOFError):
-                pass
+        if not ui.is_terminal() or (sys.stdin.isatty() and sys.stdout.isatty()):
+            self.allow_browsing = ui.confirm(
+                "Allow the model to read earlier chat logs this session? [y/N] ",
+                default=False,
+            )
         return self.allow_browsing
 
     def available(self):

@@ -5,6 +5,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
+from .. import ui
 from ..cards import SubtitleCue
 from . import tools
 from .known import normalized, tokens, vocabulary
@@ -56,29 +57,18 @@ def mine(lang, filename):
     if not rows:
         print("No new subtitle words.")
         return False
-    for start in range(0, len(rows), PAGE_SIZE):
-        page = rows[start:start + PAGE_SIZE]
-        for number, (word, count, cue) in enumerate(page, 1):
-            print(f"{number}. {word} (×{count}) · {cue.timestamp} · {cue.text}")
-        while True:
-            try:
-                answer = input("Choose numbers (1,3), n for next, or Enter to cancel: ").strip()
-            except (EOFError, KeyboardInterrupt):
-                return False
-            if not answer:
-                return False
-            if answer.lower() == "n":
-                break
-            wanted = {n.strip() for n in answer.split(",")}
-            if not wanted <= {str(n) for n in range(1, len(page) + 1)}:
-                print("Choose numbers shown on this page.")
-                continue
-            before = len(tools.cards)
-            chosen = {word: cue for number, (word, _, cue) in enumerate(page, 1) if str(number) in wanted}
-            try:
-                print(tools.collect_words(chosen.keys(), lang, contexts=chosen))
-            except KeyboardInterrupt:
-                print("Subtitle lookup interrupted.")
-            return len(tools.cards) != before
-    print("End of the candidate list.")
-    return False
+    labels = [f"{word} (×{count}) · {cue.timestamp} · {cue.text}" for word, count, cue in rows]
+    picked = ui.choose_many(
+        "Choose numbers (1,3), n for next, or Enter to cancel: ",
+        labels,
+        page_size=PAGE_SIZE,
+    )
+    if not picked:
+        return False
+    before = len(tools.cards)
+    chosen = {rows[i][0]: rows[i][2] for i in picked}
+    try:
+        print(tools.collect_words(chosen.keys(), lang, contexts=chosen))
+    except KeyboardInterrupt:
+        print("Subtitle lookup interrupted.")
+    return len(tools.cards) != before

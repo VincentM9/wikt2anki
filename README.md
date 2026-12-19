@@ -348,6 +348,23 @@ You can also change the deck yourself with commands. They don't use the AI, so t
 
 Separate words with commas. Spaces work too when there are no phrases (`/add perro gato`). The AI is told about changes you make with commands the next time you send it a message.
 
+## Desktop app
+
+Launch the standalone desktop interface (styled after the GNOME 2 Human Interface Guidelines 2.32):
+
+```sh
+python run.py gui              # native desktop window (falls back to browser)
+python run.py gui --browser    # force opening in the default web browser
+```
+
+The first time you run `python run.py gui`, `run.py` automatically installs the GUI dependencies from `requirements-gui.txt` into `.venv` (tracked with a separate stamp file so CLI commands stay lightweight).
+
+- **Linux download note:** On Linux, `pywebview` uses the Qt WebEngine backend (`PyQt6` and `PyQt6-WebEngine`), which downloads roughly ~100–200 MB of Qt libraries the first time you run `python run.py gui`.
+- **Browser fallback:** If no graphical display is available (for example over SSH or on a headless machine) or the native webview backend cannot start, wikt2anki prints the reason and serves the GUI on `127.0.0.1` (a free local port), opening it in your default browser.
+- **Single window:** Because deck tools keep session state in memory, only one window or tab can edit the deck at a time. Ownership is claimed only when a browser window's live WebSocket connects (so plain HTTP requests and reloads never lock you out), released on disconnect, and the newest window wins: the previous window stops receiving updates and shows a notice allowing you to reload and take over.
+- **What works:** Commands-only mode works with no API key (`/add`, `/card`, `/remove`, `/save`, `/send`, `/undo`, `/redo`, etc.). Open **Edit → Preferences** to switch between online and offline dictionary modes or configure an AI provider (`claude`, `openai`, `gemini`, `openrouter`, or a local server) and save API keys to `.env`. The right-top card preview renders front and back inside a sandboxed `<iframe srcdoc>` using the same `CARD_CSS` and templates as `.apkg` exports. Saved drafts are offered on startup and via **Deck → Open Draft...**.
+- **Keyboard shortcuts:** Standard `Ctrl` shortcuts work (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Shift+Ctrl+S`, `Ctrl+M`, `Ctrl+Q`, `Ctrl+Z`, `Shift+Ctrl+Z`, `Delete` outside text fields, `F1` for help, `Escape` to cancel a running task). Native GTK underline mnemonics (`Alt+letter`) are best-effort in web views because browsers and Qt WebEngine do not reliably expose them.
+
 ## Offline mode
 
 You can look words up without internet access, using a copy of Wiktionary from [kaikki.org](https://kaikki.org/). Kaikki publishes Wiktionary already converted to JSON.
@@ -446,12 +463,18 @@ For same-spelling words in multiple languages, use `.apkg` for repeat imports. T
 ## Project layout
 
 ```
-run.py                  sets up .venv and runs a command: chat, deck or dictionary
+run.py                  sets up .venv and runs a command: chat, gui, deck or dictionary
 requirements.txt
+requirements-gui.txt    optional desktop GUI dependencies (installed on `run.py gui`)
 data/                   the offline dictionary (wiktionary.db), not in git
 tests/                  unit and end-to-end tests: python run.py -m unittest discover tests
 wikt2anki/
   __main__.py           python -m wikt2anki <command>
+  ui.py                 pluggable prompt frontend and OutputRouter
+  gui/                  standalone NiceGUI desktop app (GNOME 2 HIG style)
+    app.py                NiceGUI windows, menus, toolbar, dialogs, shortcuts
+    model.py              framework-free view-model, prompt bridge, session guard
+    theme.py              GNOME 2 HIG palette and CSS overrides
   deck.py               the deck command
   wordlist.py           reading and deduplicating words for deck and chat
   cards.py              writing .apkg and .tsv files

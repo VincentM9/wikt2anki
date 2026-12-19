@@ -368,6 +368,24 @@ def chat(api=None, client=None, run_turn=None, provider="commands", model=None, 
         print(f"Resume the last checkpoint with: python run.py chat {mode}--resume {tools.draft.id}")
 
 
+def build_tools(no_web=False):
+    """Return (tool_list, system_prompt) for the AI chat loop."""
+    tool_list, system = tools.TOOLS, tools.SYSTEM
+    if no_web:
+        tool_list = [t for t in tools.TOOLS if t not in tools.WEB_TOOLS]
+        system = system.replace(tools.WEB_PARAGRAPH, "")
+    return tool_list, system
+
+
+def restore_draft(draft, draft_id, legacy_guid_lang=None):
+    """Restore a saved draft into tools.* state and return the number of cards restored."""
+    entries, tools.last_lang, guid_lang, tools.unsaved = draft.restore(draft_id)
+    tools.legacy_guid_lang = legacy_guid_lang or guid_lang
+    tools.cards.clear()
+    tools.cards.update(entries)
+    return len(entries)
+
+
 def start_draft(args, interactive):
     tools.cards.clear()
     tools.last_lang, tools.unsaved = "en", False
@@ -387,10 +405,8 @@ def start_draft(args, interactive):
             answer = input("Resume last deck? [y/N] ").strip().lower()
             if answer not in ("y", "yes"):
                 return draft
-        entries, tools.last_lang, guid_lang, tools.unsaved = draft.restore(latest[0])
-        tools.legacy_guid_lang = args.legacy_guid_lang or guid_lang
-        tools.cards.update(entries)
-        print(f"Resumed {len(entries)} word(s).")
+        count = restore_draft(draft, latest[0], args.legacy_guid_lang)
+        print(f"Resumed {count} word(s).")
     except (EOFError, KeyboardInterrupt):
         sys.exit(0)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as e:
@@ -478,10 +494,7 @@ def main():
         left = openrouter_free_requests(client)
         if left:
             note = f"{left} free requests left today"
-    tool_list, system = tools.TOOLS, tools.SYSTEM
-    if args.no_web:
-        tool_list = [t for t in tools.TOOLS if t not in tools.WEB_TOOLS]
-        system = system.replace(tools.WEB_PARAGRAPH, "")
+    tool_list, system = build_tools(args.no_web)
     if menus:
         tui.welcome(label, model, "offline" if tools.offline_db else "online", note)
     else:
@@ -501,9 +514,10 @@ def set_dictionary(parser, path):
 
 
 @contextmanager
-def session(args, client=None):
+def session(args, client=None, *, interactive=None):
     """Share draft and transcript handling between command-only and AI sessions."""
-    tools.draft = start_draft(args, sys.stdin.isatty() and sys.stdout.isatty())
+    is_interactive = (sys.stdin.isatty() and sys.stdout.isatty()) if interactive is None else interactive
+    tools.draft = start_draft(args, is_interactive)
     try:
         keys = [os.environ.get(env) for env, _ in PROVIDERS.values() if env]
         keys.append(getattr(client, "api_key", None))

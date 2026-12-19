@@ -112,6 +112,49 @@ class RunPyTests(unittest.TestCase):
                     self.assertEqual(str(stop.exception),
                                      "Python 3.11 or newer is required (this is %d.%d)." % version[:2])
 
+    def test_gui_installs_gui_requirements_with_separate_stamp(self):
+        self.venv.mkdir()
+        gui_req = self.venv.parent / "requirements-gui.txt"
+        gui_req.write_text("nicegui==4.2.0\n")
+        gui_stamp = self.venv / ".requirements-gui-installed"
+        with patch.object(run, "GUI_REQUIREMENTS", str(gui_req)), \
+                patch.object(run, "GUI_STAMP", str(gui_stamp)), \
+                patch.object(run, "venv_works", return_value=True), \
+                patch("signal.signal"), \
+                self.fake_run(), patch("sys.stderr"):
+            with patch("sys.argv", ["run.py", "deck", "hola"]):
+                run.main()
+            self.assertEqual(sum("pip" in c for c in self.calls), 1)
+            self.assertFalse(gui_stamp.exists())
+            with patch("sys.argv", ["run.py", "gui", "--browser"]):
+                run.main()
+            self.assertEqual(sum("pip" in c for c in self.calls), 2)
+            self.assertIn(str(gui_req), self.calls[-2])
+            self.assertEqual(self.calls[-1][1:], ["-m", "wikt2anki", "gui", "--browser"])
+            self.assertTrue(gui_stamp.exists())
+            # Second gui run skips reinstall when unchanged.
+            with patch("sys.argv", ["run.py", "gui"]):
+                run.main()
+            self.assertEqual(sum("pip" in c for c in self.calls), 2)
+            # Updating requirements-gui.txt reinstalls only GUI requirements.
+            gui_req.write_text("nicegui==4.2.0\npywebview==6.2.1\n")
+            with patch("sys.argv", ["run.py", "gui"]):
+                run.main()
+            self.assertEqual(sum("pip" in c for c in self.calls), 3)
+            self.assertIn(str(gui_req), self.calls[-2])
+
+    def test_gui_failed_install_exits_without_gui_stamp(self):
+        self.venv.mkdir()
+        gui_req = self.venv.parent / "requirements-gui.txt"
+        gui_req.write_text("nicegui==4.2.0\n")
+        gui_stamp = self.venv / ".requirements-gui-installed"
+        with patch.object(run, "GUI_REQUIREMENTS", str(gui_req)), \
+                patch.object(run, "GUI_STAMP", str(gui_stamp)), \
+                self.fake_run({"pip": 1}), patch("sys.stderr"):
+            with self.assertRaisesRegex(SystemExit, "Installing GUI requirements failed"):
+                run.install_requirements(str(gui_req), str(gui_stamp), "GUI requirements")
+        self.assertFalse(gui_stamp.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
