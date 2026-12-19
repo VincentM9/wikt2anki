@@ -492,6 +492,58 @@ class TranscriptionFixTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_sandbox_available(), "OS sandbox unavailable on this host")
+class PlatformSetupTests(unittest.TestCase):
+    """Regressions found when the sandboxes first ran on macOS and Windows CI."""
+
+    WINDOWS_SOURCE = {
+        "SystemRoot": r"C:\Windows",
+        "WINDIR": r"C:\Windows",
+        "SystemDrive": "C:",
+        "USERPROFILE": r"C:\Users\runner",
+        "LOCALAPPDATA": r"C:\Users\runner\AppData\Local",
+        "APPDATA": r"C:\Users\runner\AppData\Roaming",
+        "ProgramData": r"C:\ProgramData",
+        "ALLUSERSPROFILE": r"C:\ProgramData",
+        "TEMP": r"C:\Temp",
+        "TMP": r"C:\Temp",
+        "SECRET_TOKEN": "do-not-leak",
+    }
+
+    def test_appcontainer_env_has_profile_variables(self):
+        # CreateProcessW returned error 203 when USERPROFILE/LOCALAPPDATA were missing.
+        cases = [
+            {},
+            {"PATH": r"C:\Python"},
+            {"PATH": r"C:\Python", "HOME": "/tmp", "PYTHONUTF8": "1"},
+            {"USERPROFILE": r"D:\Custom", "TEMP": r"D:\T"},
+        ]
+        for env in cases:
+            with self.subTest(env=env):
+                out = sandbox.windows_child_env(env, source=self.WINDOWS_SOURCE)
+                upper = {k.upper() for k in out}
+                for key in sandbox._WINDOWS_REQUIRED_ENV:
+                    self.assertIn(key, upper)
+                self.assertNotIn("HOME", upper)
+                self.assertNotIn("SECRET_TOKEN", upper)
+                for key, value in env.items():
+                    if key.upper() != "HOME":
+                        self.assertEqual(out[key], value)
+                block = sandbox._windows_env_block(out)
+                self.assertTrue(block.endswith("\x00\x00"))
+                self.assertEqual(block.count("\x00"), len(out) + 1)
+
+    def test_seatbelt_profile_allows_dyld_shared_cache(self):
+        # Python aborted with SIGABRT under Seatbelt on macOS 13+ runners.
+        profile = sandbox.build_seatbelt_profile(
+            [sys.executable], read_paths=(), write_paths=(), network=False, extra_ro_paths=()
+        )
+        reads = next(l for l in profile.splitlines() if l.startswith("(allow file-read*"))
+        for path in ("/System/Volumes/Preboot/Cryptexes", "/private/preboot/Cryptexes", "/private/var/db/dyld"):
+            with self.subTest(path=path):
+                self.assertIn(f'(subpath "{path}")', reads)
+        self.assertNotIn("/Users", reads)
+
+
 class RealSandboxTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

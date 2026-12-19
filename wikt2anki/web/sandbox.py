@@ -80,6 +80,11 @@ _MACOS_SYS_RO_SUBPATHS = (
     "/Library/Apple",
     "/private/var/db/dyld",
     "/private/var/db/timezone",
+    # macOS 13+ keeps the dyld shared cache in the OS cryptex; without it the
+    # loader aborts (SIGABRT) before Python can print anything.
+    "/System/Volumes/Preboot/Cryptexes",
+    "/private/preboot/Cryptexes",
+    "/System/Cryptexes",
 )
 _MACOS_SYS_RO_LITERALS = (
     "/dev/null",
@@ -365,6 +370,35 @@ def _probe_macos() -> Status:
 def windows_capabilities(network: bool) -> list[str]:
     """Return the AppContainer capability SID list (empty offline, internetClient online)."""
     return [INTERNET_CLIENT_CAPABILITY] if network else []
+
+
+# CreateProcessW fails with ERROR_ENVVAR_NOT_FOUND (203) for an AppContainer child
+# whose environment lacks these: Windows reads them to set up the container's own
+# profile folder. They are paths only; the container's ACLs still block access.
+_WINDOWS_REQUIRED_ENV = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    "TEMP",
+    "TMP",
+)
+
+
+def windows_child_env(env: dict[str, str], source: dict[str, str] | None = None) -> dict[str, str]:
+    """Return ``env`` without HOME, plus the variables AppContainer creation needs."""
+    source = os.environ if source is None else source
+    upper = {k.upper(): v for k, v in source.items()}
+    out = {k: v for k, v in env.items() if k.upper() != "HOME"}
+    present = {k.upper() for k in out}
+    for key in _WINDOWS_REQUIRED_ENV:
+        if key not in present and key in upper:
+            out[key] = upper[key]
+    return out
 
 
 def _windows_env_block(env: dict[str, str]) -> str:
@@ -787,8 +821,7 @@ def _run_windows(
         si.StartupInfo.hStdError = stderr_w
         si.lpAttributeList = attr_ptr
 
-        clean_env = {k: v for k, v in env.items() if k.upper() not in ("HOME", "USERPROFILE")}
-        env_block = ctypes.create_unicode_buffer(_windows_env_block(clean_env))
+        env_block = ctypes.create_unicode_buffer(_windows_env_block(windows_child_env(env)))
         cmdline = ctypes.create_unicode_buffer(subprocess.list2cmdline([str(a) for a in argv]))
         cwd_str = str(cwd) if cwd else None
 
