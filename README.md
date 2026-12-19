@@ -54,7 +54,8 @@ In a word file, put one word or phrase per line. Blank lines and lines starting 
 | Option | What it does |
 |---|---|
 | `-f FILE` | Read words from a file |
-| `-l`, `--lang` | Language of the words, such as `fr`, `es` or `ja` (default `en`). Definitions are always in English. |
+| `-l`, `--lang` | Language of the words, such as `fr`, `es` or `ja` (default `en`). |
+| `--defs` | Language of the definitions, such as `fr`, `de` or `es` (default `en`; non-English uses `--offline`) |
 | `-d`, `--deck` | Deck name in Anki (default "Wiktionary Vocabulary") |
 | `-o FILE` | Output file (default `wiktionary.apkg`) |
 | `--tsv FILE` | Write a plain text file instead, for Anki's import screen |
@@ -119,14 +120,22 @@ python run.py chat --commands-only
 | `/undo`, `/redo` | Undo or redo the last change |
 | `/save words.apkg` | Save the deck (`.apkg` or `.tsv`) |
 | `/send My deck` | Send the deck to a running Anki |
-| `/mine es: episode.srt` | Pick words from a subtitle file |
+| `/mine es: episode.srt` | Pick words from subtitles, books, text, audio, or URLs |
 | `/cloze fr: pomme` | Make a fill-in-the-blank card |
 | `/pronounce es: casa` | Add pronunciation and audio |
 | `/known es: casa` | Remember words you already know |
+| `/known sync es:` | Sync known words from your Anki collection |
+| `/next es: 20` | Suggest the most frequent unknown words |
 | `/downloads` | Show or set download approval (`ask` / `auto`) and list session files |
 | `/help` | Show every command |
 
 Your deck is saved as a draft while you work. Next time, the chat offers to pick up where you left off (or use `--resume`). Type `quit` to leave.
+
+`/known sync es:` reads the words you've already reviewed in Anki (through AnkiConnect) into your known list, so the AI, `/mine` and `/next` skip them (`/add` still adds what you ask for). It finds wikt2anki cards by their `wikt2anki::es` tag. Cards made with an older version don't have the tag yet: send the deck to Anki again (`--anki` or `/send`) to add it, or name the deck and field, like `/known sync es: deck "Spanish" field Word`. Add `mature` to count only cards with an interval of 21 days or more, or `reviewed` to go back to counting every reviewed card. Settings are remembered, and the chat refreshes them quietly at startup when Anki is open.
+
+### Sentence mining
+
+`/mine LANG: SOURCE` extracts new words in any language from subtitles (`.srt`, `.vtt`, `.ass`, `.ssa`), plain text (`.txt`), books and documents (`.epub`, `.pdf`, `.html`/`.htm`), local or downloaded audio (transcribed locally with short clipped audio added to each card when PyAV is available), and public URLs including video pages (captions only). Words are ranked by how often they appear in the source, then by general frequency, skipping known words and words already in the deck. Each card keeps its sentence with the mined word highlighted, its label, timestamp when available, and a clickable link (timestamped for YouTube). Books, PDFs, HTML, audio transcription, and clip cutting run inside the OS sandbox.
 
 ### Useful chat options
 
@@ -134,6 +143,7 @@ Your deck is saved as a draft while you work. Next time, the chat offers to pick
 |---|---|
 | `--provider`, `--model` | Pick the AI without the menus |
 | `--offline` | Look words up in your downloaded dictionary |
+| `--defs` | Language of the definitions, such as `fr`, `de` or `es` (default `en`; non-English uses `--offline`) |
 | `--no-web` | Don't let the AI use the web |
 | `--no-log` | Don't keep a chat log |
 | `--resume` | Reopen your last draft |
@@ -150,6 +160,16 @@ This opens the same features in a window: a deck list, a card preview and a chat
 
 The first launch downloads the extra packages it needs (on Linux about 100–200 MB). If a window can't open, for example over SSH, it opens in your web browser instead. You can choose that yourself with `--browser`.
 
+## Anki add-on
+
+You can also make cards straight inside Anki without opening a terminal or installing AnkiConnect:
+
+```sh
+python run.py addon
+```
+
+This creates `dist/wikt2anki.ankiaddon`. In Anki, open **Tools > Add-ons > Install from file…**, pick that file, and restart Anki. Then open **Tools > Wiktionary cards…** to enter a language, words, deck name, and options.
+
 ## Offline dictionary
 
 You can download Wiktionary for a language and look words up without internet:
@@ -159,7 +179,15 @@ python run.py dictionary download es fr       # or /download es in the chat
 python run.py deck pomme maison --lang fr --offline
 ```
 
-Spanish is about 100 MB, English about 530 MB. Check for newer data with `python run.py dictionary languages` and update with `python run.py dictionary update`.
+To get definitions in another language (such as French, German, Spanish, Portuguese, Russian, Chinese, Japanese, Polish, Dutch, Italian, Korean, Greek, Vietnamese, Czech or Turkish), add `--defs`:
+
+```sh
+python run.py dictionary download en --defs fr   # or /download en --defs fr in the chat
+python run.py deck bird --lang en --offline --defs fr
+python run.py chat --offline --defs fr
+```
+
+Spanish is about 100 MB, English about 530 MB (non-English editions are smaller, e.g. English words in French Wiktionary are about 23 MB). Check for newer data with `python run.py dictionary languages` and update with `python run.py dictionary update`. Existing English-definition databases keep working without re-downloading.
 
 The data comes from [kaikki.org](https://kaikki.org/) and is stored in `data/`. To keep it somewhere else, set `WIKT2ANKI_DATA` to a folder. The chat AI still needs internet unless you use a local model.
 
@@ -167,7 +195,7 @@ The data comes from [kaikki.org](https://kaikki.org/) and is stored in `data/`. 
 
 - **Re-importing is safe.** Making the same deck again and importing it updates your cards instead of duplicating them. If you first imported a deck in a language other than English with an older version, add `--legacy-guid-lang fr` (your language) every time so Anki keeps your review history.
 - **Don't mix methods for one deck.** Sending a deck with `--anki` and also importing it as a `.apkg` can create duplicates. Stick to one, and use either `--reverse` or no `--reverse` every time.
-- **Only English Wiktionary works.** Definitions are always in English, whatever language you're learning.
+- **Online lookups use English Wiktionary.** Online definitions are always in English. For definitions in another language, download that edition for the offline dictionary with `--defs` (see [Offline dictionary](#offline-dictionary)).
 - **Words that weren't found** are listed at the end so you can fix the spelling and try again.
 - **Lookups are rate-limited** to respect Wikimedia's rules. If you see "too many requests", add `--delay 1`.
 
@@ -178,6 +206,7 @@ run.py              sets up .venv and runs the commands
 requirements.txt
 requirements-gui.txt
 tests/              python run.py -m unittest discover tests
+addon/              Anki add-on (built with python run.py addon)
 wikt2anki/
   deck.py           the deck command
   cards.py          writes .apkg and .tsv files

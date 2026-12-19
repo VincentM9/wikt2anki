@@ -27,6 +27,8 @@ from contextlib import contextmanager
 
 import requests
 
+from .. import anki_known
+from ..dictionary import editions
 from ..paths import DATA_DIR, DEFAULT_DB, prepare_default_db
 from .drafts import Draft
 from .edits import EditHistory
@@ -55,6 +57,8 @@ def parse_args():
                    help="look words up in the offline dictionary instead of online Wiktionary "
                         "(default DB: data/wiktionary.db). The AI still needs internet "
                         "unless you use --provider local.")
+    p.add_argument("--defs", default="en",
+                   help="language of the definitions, e.g. fr, de, es (offline only for non-English)")
     p.add_argument("--no-web", action="store_true",
                    help="don't let the AI search the web or read web pages")
     p.add_argument("--no-menu", action="store_true",
@@ -215,6 +219,7 @@ def chat(api=None, client=None, run_turn=None, provider="commands", model=None, 
                           deck_words=len(tools.cards))
 
     log_start()
+    anki_known.start_background_refresh()
     if not commands_only:
         budget = ContextBudget(client, system, active_tools, provider=provider, model=model, window=window)
         budget.percent = load_threshold(DATA_DIR)
@@ -375,6 +380,12 @@ def build_tools(no_web=False):
     if no_web:
         tool_list = [t for t in tools.TOOLS if t not in tools.WEB_TOOLS]
         system = system.replace(tools.WEB_PARAGRAPH, "")
+    def_lang = editions.normalize_def_lang(tools.def_lang)
+    if def_lang != "en":
+        system += (
+            f"\n\nActive definition language: {editions.edition_name(def_lang)} ({def_lang}). "
+            "Use lookup_words with the offline dictionary for this edition."
+        )
     return tool_list, system
 
 
@@ -419,7 +430,7 @@ def main():
     p, args = parse_args()
     prepare_default_db(args.offline or DEFAULT_DB)
     if args.commands_only:
-        set_dictionary(p, args.offline)
+        set_dictionary(p, args.offline, args.defs)
         print("Commands only. Type /help for commands or 'quit' to exit.")
         with session(args):
             chat()
@@ -483,7 +494,7 @@ def main():
             args.base_url, model = model
         args.model = args.model or model
         args.login = args.login or sign_in == "browser"
-    set_dictionary(p, args.offline)
+    set_dictionary(p, args.offline, args.defs)
 
     api, client, run_turn, provider = connection or connect(args, from_dotenv)
     model = args.model or PROVIDERS[provider][1]
@@ -507,11 +518,15 @@ def main():
         chat(api, client, run_turn, provider, model, tool_list, system, args.context_window)
 
 
-def set_dictionary(parser, path):
+def set_dictionary(parser, path, def_lang="en"):
+    def_lang = editions.normalize_def_lang(def_lang)
     if path and not os.path.exists(path):
         parser.error(f"{path} not found. Download a language first: "
                      "python run.py dictionary download es")
     tools.offline_db = path
+    tools.def_lang = def_lang
+    if def_lang != "en" and not path:
+        print(editions.missing_edition_message("en", def_lang))
 
 
 @contextmanager

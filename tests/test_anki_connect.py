@@ -51,6 +51,8 @@ class FakeAnki:
         self.calls = []
         self.multi_sizes = []
         self.stored_media = {}
+        self.tagged = []  # (note_id, tags) from addTags
+        self.fail_tags = False
         self.next_id = 1000
 
     def post(self, url, json=None, timeout=None, **kwargs):
@@ -96,6 +98,11 @@ class FakeAnki:
                 if self._matches(query, deck_name, model_name, word):
                     return {"result": [note_id], "error": None}
             return {"result": [], "error": None}
+        if action == "addTags":
+            if self.fail_tags:
+                return {"result": None, "error": "tagging failed"}
+            self.tagged.append((tuple(params["notes"]), params["tags"]))
+            return {"result": None, "error": None}
         if action == "updateNoteFields":
             note_id = params["note"]["id"]
             if note_id in self.fail_update:
@@ -308,6 +315,8 @@ class SendCardsTests(unittest.TestCase):
                 "Definition": "<p>dog</p>",
                 "Source": '<a href="https://en.wiktionary.org/wiki/perro">Wiktionary</a>',
             },
+            # Lets /known sync tell the note's language.
+            "tags": ["wikt2anki::es"],
         }])
 
     def test_multi_batching_boundaries_property(self):
@@ -337,6 +346,27 @@ class SendCardsTests(unittest.TestCase):
                     if item["action"] == "addNote"
                 ]
                 self.assertEqual(seen_added, [f"w{i}" for i in range(count)])
+
+    def test_existing_notes_get_the_language_tag_in_the_same_batch(self):
+        # Notes sent before wikt2anki tagged its notes get wikt2anki::<lang> on the next
+        # send, so /known sync can find them; a tagging error never fails the card.
+        from wikt2anki import anki_connect
+        model = "Wiktionary Word"
+        for lang, fail_tags in (("es", False), ("fr", False), ("es", True)):
+            with self.subTest(lang=lang, fail_tags=fail_tags):
+                anki = FakeAnki(models=[model], existing={("Deck", model, "casa"): 77})
+                anki.fail_tags = fail_tags
+                rows = [("casa", "<p>house</p>", "https://en.wiktionary.org/wiki/casa", lang),
+                        ("perro", "<p>dog</p>", "https://en.wiktionary.org/wiki/perro", lang)]
+                with patch("requests.post", side_effect=anki.post):
+                    result = anki_connect.send_cards(rows, "Deck", legacy_guid_lang=lang)
+                self.assertEqual((result.added, result.updated, result.failed), (1, 1, []))
+                if not fail_tags:
+                    self.assertEqual(anki.tagged, [((77,), f"wikt2anki::{lang}")])
+                writes = [body for _, body, _ in anki.calls if body["action"] == "multi"
+                          and any(a["action"] == "updateNoteFields" for a in body["params"]["actions"])]
+                self.assertEqual(len(writes), 1)
+                self.assertIn("addTags", [a["action"] for a in writes[0]["params"]["actions"]])
 
     def test_query_escaping_special_characters(self):
         from wikt2anki import anki_connect

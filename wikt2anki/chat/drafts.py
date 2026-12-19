@@ -8,7 +8,7 @@ from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 
-from ..cards import CardEntry, Cloze, Pronunciation, SubtitleCue
+from ..cards import CardEntry, Cloze, Pronunciation, SourceContext
 
 
 class Draft:
@@ -58,9 +58,7 @@ class Draft:
                     raise ValueError("invalid meaning selection in draft")
                 if not isinstance(data["source"], str):
                     raise ValueError("invalid source in draft")
-                context = SubtitleCue(**data["context"]) if data.get("context") else None
-                if context and not all(isinstance(v, str) for v in vars(context).values()):
-                    raise ValueError("invalid subtitle context in draft")
+                context = SourceContext(**data["context"]) if data.get("context") else None
                 clozes = tuple(Cloze(**c) for c in data.get("clozes", []))
                 sound = Pronunciation(**data["pronunciation"]) if data.get("pronunciation") else None
                 cards[word, code] = CardEntry([tuple(s) for s in defs], data["source"],

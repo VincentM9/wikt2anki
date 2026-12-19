@@ -4,6 +4,7 @@
     gui          open the standalone desktop GUI
     deck         look up a list of words and write a deck
     dictionary   the offline dictionary: download, update, build, lookup, languages
+    addon        build the Anki add-on package (dist/wikt2anki.ankiaddon)
 """
 
 import importlib
@@ -14,6 +15,7 @@ COMMANDS = {
     "gui": "wikt2anki.gui.app",
     "deck": "wikt2anki.deck",
     "dictionary": "wikt2anki.dictionary.cli",
+    "addon": "wikt2anki.addon_build",
 }
 # The script names from before the code moved into this package.
 ALIASES = {"chat.py": "chat", "make_deck.py": "deck", "offline.py": "dictionary"}

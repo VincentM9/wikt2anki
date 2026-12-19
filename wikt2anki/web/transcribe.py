@@ -147,14 +147,17 @@ def audio_duration_seconds(path: Path) -> float | None:
     return None
 
 
-def transcribe_in_child(
+def transcribe_segments_in_child(
     path: str | Path,
     *,
     language: str = "",
     model_name: str = DEFAULT_MODEL,
     model_cache: str = "",
-) -> str:
-    """Run local faster-whisper transcription inside the offline child process."""
+) -> dict:
+    """Run local faster-whisper transcription inside the offline child process.
+
+    Returns ``{"text": str, "segments": [{"start": float, "end": float, "text": str}, ...]}``.
+    """
     audio_path = Path(path)
     duration = audio_duration_seconds(audio_path)
     if duration is not None and duration > MAX_AUDIO_SECONDS:
@@ -170,9 +173,39 @@ def transcribe_in_child(
     if model_cache:
         kwargs["download_root"] = model_cache
     model = WhisperModel(model_name, **kwargs)
-    segments, _ = model.transcribe(str(audio_path), language=language.strip() or None)
-    lines = [seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()]
-    return "\n".join(lines)
+    raw_segments, _ = model.transcribe(str(audio_path), language=language.strip() or None)
+    segments = []
+    lines = []
+    for seg in raw_segments:
+        text = getattr(seg, "text", "").strip()
+        if not text:
+            continue
+        lines.append(text)
+        start = getattr(seg, "start", None)
+        end = getattr(seg, "end", None)
+        if isinstance(start, (int, float)) and isinstance(end, (int, float)):
+            segments.append({
+                "start": round(max(0.0, float(start)), 3),
+                "end": round(max(0.0, float(end)), 3),
+                "text": text,
+            })
+    return {"text": "\n".join(lines), "segments": segments}
+
+
+def transcribe_in_child(
+    path: str | Path,
+    *,
+    language: str = "",
+    model_name: str = DEFAULT_MODEL,
+    model_cache: str = "",
+) -> str:
+    """Run local faster-whisper transcription inside the offline child process."""
+    return transcribe_segments_in_child(
+        path,
+        language=language,
+        model_name=model_name,
+        model_cache=model_cache,
+    )["text"]
 
 
 def transcribe_audio(
@@ -196,6 +229,9 @@ def transcribe_audio(
     if not ok:
         raise WebError("unavailable", msg)
     print("  transcribing (this can take a while) ...")
+    read_paths: list[str | Path] = [cwd, cache_dir]
+    if Path(path).resolve().parent != Path(cwd).resolve():
+        read_paths.append(path)
     return extract.run_extract(
         "audio",
         path,
@@ -204,6 +240,6 @@ def transcribe_audio(
         model_name=model_name,
         model_cache=str(cache_dir),
         timeout=extract.TRANSCRIBE_TIMEOUT,
-        read_paths=[cwd, cache_dir],
+        read_paths=read_paths,
         use_sandbox=use_sandbox,
     )

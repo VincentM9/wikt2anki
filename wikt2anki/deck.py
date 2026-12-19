@@ -21,7 +21,7 @@ import requests
 
 from . import anki_connect
 from .cards import format_back, write_apkg, write_tsv
-from .dictionary import offline
+from .dictionary import editions, offline
 from .dictionary.wiktionary import (
     DEFAULT_DELAY, DEFAULT_WORKERS, MAX_WORKERS, fetch_definitions, fetch_many,
 )
@@ -37,6 +37,8 @@ def main():
                    help="language code of the words' entries, e.g. en, fr, de, es, ja (default: en)")
     p.add_argument("--wiki", default="en",
                    help="which Wiktionary to query, i.e. the language of the definitions (default: en)")
+    p.add_argument("--defs", default=None,
+                   help="language of the definitions, e.g. fr, de, es (offline only for non-English)")
     p.add_argument("-d", "--deck", default="Wiktionary Vocabulary", help="Anki deck name")
     output = p.add_mutually_exclusive_group()
     output.add_argument("-o", "--out", default="wiktionary.apkg", help="output .apkg path")
@@ -89,6 +91,12 @@ def _export(p, args):
         p.error(f"{args.offline} not found. Download a language first: "
                 "python run.py dictionary download es")
 
+    def_lang = editions.normalize_def_lang(args.defs if args.defs is not None else args.wiki)
+    if not args.offline and def_lang != "en":
+        p.error(editions.missing_edition_message(args.lang, def_lang))
+    if args.offline and def_lang != "en" and args.lang not in offline.languages(args.offline, def_lang=def_lang):
+        p.error(editions.offline_missing_message(args.lang, def_lang))
+
     words = unique_words(chain(args.words, read_words(args.file) if args.file else ()))
     if not words:
         p.error("give some words or --file")
@@ -102,11 +110,11 @@ def _export(p, args):
                    words,
                    lambda word, session: (
                        fetch_definitions(
-                           word, args.lang, args.wiki, args.max_defs, not args.no_examples, session,
+                           word, args.lang, def_lang, args.max_defs, not args.no_examples, session,
                            follow_forms=False)
                        if args.no_follow_forms else
                        fetch_definitions(
-                           word, args.lang, args.wiki, args.max_defs, not args.no_examples, session)
+                           word, args.lang, def_lang, args.max_defs, not args.no_examples, session)
                    ),
                    delay=args.delay,
                    workers=args.workers,
@@ -116,13 +124,15 @@ def _export(p, args):
             error = None
             if args.offline:
                 try:
+                    kwargs = {} if def_lang == "en" else {"def_lang": def_lang}
                     if args.no_follow_forms:
                         defs = offline.fetch_definitions(
                             word, args.lang, args.max_defs, not args.no_examples, args.offline,
-                            follow_forms=False)
+                            follow_forms=False, **kwargs)
                     else:
                         defs = offline.fetch_definitions(
-                            word, args.lang, args.max_defs, not args.no_examples, args.offline)
+                            word, args.lang, args.max_defs, not args.no_examples, args.offline,
+                            **kwargs)
                 except requests.RequestException as e:
                     defs, error = None, e
             else:
@@ -132,8 +142,10 @@ def _export(p, args):
                 missing.append(word)
                 continue
             if defs:
-                source = f"https://{args.wiki}.wiktionary.org/wiki/{quote(word.replace(' ', '_'))}"
-                cards.append((word, format_back(defs), source, args.lang))
+                source = editions.wiktionary_source(word, def_lang)
+                row = ((word, format_back(defs), source, args.lang) if def_lang == "en"
+                       else (word, format_back(defs), source, args.lang, def_lang))
+                cards.append(row)
                 print(f"[{i}/{len(words)}] {word}: {len(defs)} definition(s)")
             else:
                 print(f"[{i}/{len(words)}] {word}: no '{args.lang}' entry found", file=sys.stderr)

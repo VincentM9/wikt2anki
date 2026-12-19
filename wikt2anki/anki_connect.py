@@ -11,10 +11,13 @@ from urllib.parse import urlsplit
 
 import requests
 
+from .dictionary import editions
 from .cards import (
     CARD_CSS,
+    MINE_MEDIA_RE,
     WORD_FIELDS,
     _fronts,
+    language_tag,
     format_source,
     word_model_name,
     word_model_templates,
@@ -64,7 +67,7 @@ def resolve_url(url=None):
     return target
 
 
-def invoke(action, params=None, *, url=None):
+def invoke(action, params=None, *, url=None, timeout=None):
     """Send a single AnkiConnect v6 action and return its result field."""
     target = resolve_url(url)
     payload = {
@@ -73,7 +76,7 @@ def invoke(action, params=None, *, url=None):
         "params": {} if params is None else params,
     }
     try:
-        response = requests.post(target, json=payload, timeout=TIMEOUT)
+        response = requests.post(target, json=payload, timeout=TIMEOUT if timeout is None else timeout)
     except requests.ConnectionError as exc:
         raise AnkiConnectError(NOT_RUNNING_MESSAGE) from exc
     except requests.Timeout as exc:
@@ -98,9 +101,9 @@ def invoke(action, params=None, *, url=None):
     return data["result"]
 
 
-def check_connection(*, url=None):
+def check_connection(*, url=None, timeout=None):
     """Verify AnkiConnect is reachable and responding cleanly."""
-    return invoke("version", url=url)
+    return invoke("version", url=url, timeout=timeout)
 
 
 def escape_query(value):
@@ -113,10 +116,13 @@ def escape_query(value):
             .replace(":", "\\:"))
 
 
-def _note_query(deck_name, model_name, word):
-    return (f'deck:"{escape_query(deck_name)}" '
-            f'note:"{escape_query(model_name)}" '
-            f'Word:"{escape_query(word)}"')
+def _note_query(deck_name, model_name, word, def_lang="en"):
+    query = (f'deck:"{escape_query(deck_name)}" '
+             f'note:"{escape_query(model_name)}" '
+             f'Word:"{escape_query(word)}"')
+    if def_lang and def_lang != "en":
+        query += f' Source:"{escape_query(def_lang)}.wiktionary.org"'
+    return query
 
 
 def _invoke_multi(actions, *, url=None):
@@ -144,7 +150,8 @@ def _invoke_multi(actions, *, url=None):
 
 
 def send_cards(cards, deck_name, reverse=False, legacy_guid_lang="en", *,
-               pronunciations=None, media_dir=None, url=None):
+               pronunciations=None, media_dir=None, context_media=None,
+               context_media_dir=None, url=None):
     """Send cards to Anki via AnkiConnect, updating existing notes matched by Word.
 
     Creates the deck and note type if missing without modifying existing note types.
@@ -175,9 +182,11 @@ def send_cards(cards, deck_name, reverse=False, legacy_guid_lang="en", *,
         }, url=target)
 
     prepared = []
+    tags = []
     media_files = {}
-    for word, back, source, lang, front in rows:
+    for raw, (word, back, source, lang, front) in zip(cards, rows):
         source_html = format_source(source)
+        def_lang = raw[4] if len(raw) >= 5 and raw[4] else editions.source_def_lang(source)
         pronunciation = (pronunciations or {}).get((word, lang))
         if pronunciation:
             source_html += pronunciation.answer_html()
@@ -185,7 +194,15 @@ def send_cards(cards, deck_name, reverse=False, legacy_guid_lang="en", *,
                 media_path = Path(media_dir, pronunciation.media)
                 if media_path.is_file():
                     media_files[pronunciation.media] = media_path
-        prepared.append((front, back, source_html))
+        prepared.append((front, back, source_html, def_lang))
+        tags.append(language_tag(lang))
+
+    if context_media and context_media_dir is not None:
+        for name in context_media:
+            if isinstance(name, str) and MINE_MEDIA_RE.fullmatch(name):
+                clip_path = Path(context_media_dir, name)
+                if clip_path.is_file():
+                    media_files[name] = clip_path
 
     if media_files:
         media_names = list(media_files)
@@ -205,8 +222,8 @@ def send_cards(cards, deck_name, reverse=False, legacy_guid_lang="en", *,
                 raise AnkiConnectError(f"Failed to upload media '{name}': {reply['error']}")
 
     find_actions = [
-        {"action": "findNotes", "params": {"query": _note_query(deck_name, model_name, front)}}
-        for front, _, _ in prepared
+        {"action": "findNotes", "params": {"query": _note_query(deck_name, model_name, front, def_lang)}}
+        for front, _, _, def_lang in prepared
     ]
     find_replies = _invoke_multi(find_actions, url=target)
 
@@ -214,7 +231,7 @@ def send_cards(cards, deck_name, reverse=False, legacy_guid_lang="en", *,
     updated = 0
     failed = []
     write_ops = []
-    for (front, back, source_html), reply in zip(prepared, find_replies):
+    for (front, back, source_html, _), tag, reply in zip(prepared, tags, find_replies):
         if reply["error"] is not None:
             failed.append((front, str(reply["error"])))
             continue
@@ -223,6 +240,11 @@ def send_cards(cards, deck_name, reverse=False, legacy_guid_lang="en", *,
             failed.append((front, "malformed findNotes result"))
             continue
         if note_ids:
+            # Tag notes made before wikt2anki tagged its notes, so /known sync can tell
+            # their language. Same multi batch; a failure here doesn't fail the card.
+            write_ops.append(("tag", front, {
+                "action": "addTags", "params": {"notes": [note_ids[0]], "tags": tag},
+            }))
             write_ops.append(("updated", front, {
                 "action": "updateNoteFields",
                 "params": {
@@ -247,12 +269,16 @@ def send_cards(cards, deck_name, reverse=False, legacy_guid_lang="en", *,
                             "Definition": back,
                             "Source": source_html,
                         },
+                        "tags": [tag],
                     }
                 },
             }))
 
     write_replies = _invoke_multi([op[2] for op in write_ops], url=target)
+
     for (kind, front, _), reply in zip(write_ops, write_replies):
+        if kind == "tag":
+            continue
         if reply["error"] is not None:
             failed.append((front, str(reply["error"])))
         elif kind == "added":

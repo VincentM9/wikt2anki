@@ -154,6 +154,8 @@ class DownloadRecord:
     size_bytes: int
     text: str
     truncated: bool = False
+    segments: list[dict] = field(default_factory=list)
+    cues: list[dict] = field(default_factory=list)
 
 
 _ACTIVE_LOCK = threading.Lock()
@@ -644,5 +646,7 @@ def download_and_extract(url: str, store: DownloadStore, *, language: str = "") 
         size_bytes=size_bytes,
         text=extracted["text"],
         truncated=bool(extracted.get("truncated")),
+        segments=extracted.get("segments") or [],
+        cues=extracted.get("cues") or [],
     )
     return store.register(record)

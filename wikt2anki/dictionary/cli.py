@@ -15,7 +15,7 @@ import sys
 import zlib
 
 from ..paths import DEFAULT_DB, prepare_default_db
-from . import offline
+from . import editions, offline
 
 
 def main():
@@ -34,20 +34,28 @@ def _main():
     b.add_argument("dump", help="path to the kaikki.org download")
     b.add_argument("-l", "--lang", action="append",
                    help="language code to include (repeatable, e.g. --lang fr --lang en); default: all")
+    b.add_argument("--defs", default="en",
+                   help="language of the definitions / Wiktionary edition (default: en)")
     b.add_argument("--db", default=DEFAULT_DB, help="database to write (default: data/wiktionary.db)")
     q = sub.add_parser("lookup", help="print a word's definitions from the database")
     q.add_argument("word")
     q.add_argument("-l", "--lang", default="en")
+    q.add_argument("--defs", default="en",
+                   help="language of the definitions / Wiktionary edition (default: en)")
     q.add_argument("-n", "--max-defs", type=int, default=5)
     q.add_argument("--db", default=DEFAULT_DB)
     s = sub.add_parser("languages", help="show downloaded languages and whether kaikki.org "
                                          "has newer data")
     d = sub.add_parser("download", help="download languages from kaikki.org and add them, "
-                                        "e.g. download es Galician")
+                                        "e.g. download es Galician  or  download en --defs fr")
     d.add_argument("languages", nargs="+", help="language codes or names")
+    d.add_argument("--defs", default="en",
+                   help="language of the definitions / Wiktionary edition (default: en)")
     u = sub.add_parser("update", help="update downloaded languages (all by default), or "
                                       "'update app' to update wikt2anki from GitHub")
     u.add_argument("languages", nargs="*", help="language codes or names, or 'app'")
+    u.add_argument("--defs", default=None,
+                   help="update only languages with this definition language")
     for cmd in (s, d, u):
         cmd.add_argument("--db", default=DEFAULT_DB)
     args = p.parse_args()
@@ -64,9 +72,15 @@ def _main():
         if args.command == "languages":
             success = downloads.show_languages(args.db)
         elif args.command == "download":
-            success = downloads.download_languages(args.languages, args.db)
+            def_lang = editions.normalize_def_lang(args.defs)
+            success = (downloads.download_languages(args.languages, args.db)
+                       if def_lang == "en"
+                       else downloads.download_languages(args.languages, args.db, def_lang=def_lang))
         else:
-            success = downloads.update_languages(args.languages, args.db)
+            success = (downloads.update_languages(args.languages, args.db)
+                       if args.defs is None
+                       else downloads.update_languages(args.languages, args.db,
+                                                       def_lang=editions.normalize_def_lang(args.defs)))
         if success is False:
             sys.exit(1)
         return
@@ -75,13 +89,21 @@ def _main():
         if not args.lang:
             print("No --lang given: including every language. This takes much longer and makes "
                   "a much bigger database.", file=sys.stderr)
-        kept, counts = offline.build(args.dump, args.db, args.lang)
+        def_lang = editions.normalize_def_lang(args.defs)
+        kept, counts = (offline.build(args.dump, args.db, args.lang)
+                        if def_lang == "en"
+                        else offline.build(args.dump, args.db, args.lang, def_lang=def_lang))
         print(f"Saved {kept:,} entries to {args.db}: "
               + ", ".join(f"{code} {n:,}" for code, n in counts))
     else:
-        defs = offline.fetch_definitions(args.word, args.lang, args.max_defs, db_path=args.db)
+        def_lang = editions.normalize_def_lang(args.defs)
+        defs = (offline.fetch_definitions(args.word, args.lang, args.max_defs, db_path=args.db)
+                if def_lang == "en"
+                else offline.fetch_definitions(args.word, args.lang, args.max_defs,
+                                               db_path=args.db, def_lang=def_lang))
         if not defs:
-            sys.exit(f"No '{args.lang}' entry for {args.word!r} in {args.db}.")
+            extra = "" if def_lang == "en" else f" (defs: '{def_lang}')"
+            sys.exit(f"No '{args.lang}' entry{extra} for {args.word!r} in {args.db}.")
         for pos, gloss, exs in defs:
             print(f"{pos}: {gloss}")
             for e in exs:

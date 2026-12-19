@@ -20,8 +20,10 @@ HELP = """Commands (these don't use the AI, so they're instant and free):
   /add-file FILE  add words from a text file (one per line, # starts a comment)
   /remove-file FILE  remove words from a text file; e.g. /remove-file es: words.txt
   /remove WORDS   remove words:  /remove hola, gracias   (or /remove es: hola)
-  /mine es: FILE  choose vocabulary from a Spanish .srt subtitle file
+  /mine LANG: SRC mine vocabulary from subtitles, text, books, audio, or URLs
   /known [WORDS]  list or mark known words: /known es: casa, perro
+  /known sync LANG: [deck "NAME"] [field NAME] [mature|reviewed]  sync known words from Anki
+  /next LANG: [N] suggest the N most frequent unknown words (default 20)
   /unlearn WORDS  remove from the known list: /unlearn es: casa
   /list           show the words in the deck
   /undo, /redo    undo or redo the last deck edit (up to 20 steps this session)
@@ -32,7 +34,7 @@ HELP = """Commands (these don't use the AI, so they're instant and free):
   /save FILE      save as .apkg or .tsv; /save --reverse FILE.apkg adds reverse cards
   /send [DECK]    send to running Anki via AnkiConnect (/send --reverse NAME for reverse cards)
   /languages      show downloaded dictionary languages and whether they're up to date
-  /download LANG  download a language for offline lookups:  /download es  /download Galician
+  /download LANG [--defs DEF]  download a language for offline lookups:  /download en --defs fr
   /downloads [ask|auto]  show download mode/files, or skip approval for this session
   /update [LANG]  update all downloaded languages, or only some:  /update es fr
   /update app     update wikt2anki itself from GitHub
@@ -68,15 +70,23 @@ def split_command_words(arg, *, allow_file=False):
 
 def run_data_command(name, args):
     """/languages, /download and /update. Returns False: they never change the deck."""
-    from ..dictionary import downloads  # needs rich, so only load it when it's used
+    from ..dictionary import downloads, editions  # needs rich, so only load it when it's used
     db = tools.offline_db or DEFAULT_DB
     if name == "/languages":
         downloads.show_languages(db)
     elif name == "/download":
-        if not args:
-            print("Usage: /download es  (a language code or name, e.g. /download Galician)")
+        try:
+            langs, def_lang = editions.parse_defs_flag(args)
+        except ValueError as e:
+            print(e)
             return False
-        downloads.download_languages(args, db)
+        if not langs:
+            print("Usage: /download es  or  /download en --defs fr")
+            return False
+        if def_lang == "en":
+            downloads.download_languages(langs, db)
+        else:
+            downloads.download_languages(langs, db, def_lang=def_lang)
         if not tools.offline_db and os.path.exists(db):
             print("You're in online mode, so lookups still use online Wiktionary. Choose "
                   "Offline mode (or --offline) next time to use the downloaded data.")
@@ -85,7 +95,15 @@ def run_data_command(name, args):
         if app_update.update_app():
             print("Your current deck is still in memory: save it before restarting.")
     else:
-        downloads.update_languages(args, db)
+        try:
+            langs, def_lang = editions.parse_defs_flag(args, default=None)
+        except ValueError as e:
+            print(e)
+            return False
+        if def_lang is None:
+            downloads.update_languages(langs, db)
+        else:
+            downloads.update_languages(langs, db, def_lang=def_lang)
     return False
 
 
@@ -163,7 +181,9 @@ def preview_card(arg):
                 print(f"  {n}. ({pos}) {gloss}")
     if entry.context:
         cue = entry.context
-        print(f"Subtitle (example {example_numbers[cue.text]}): {cue.text}\n  {cue.filename} · {cue.timestamp}")
+        meta = " · ".join(filter(None, (cue.filename, cue.timestamp, cue.url)))
+        sound = f" [sound:{cue.media}]" if cue.media else ""
+        print(f"Context (example {example_numbers[cue.text]}): {cue.text}\n  {meta}{sound}")
     for cloze in entry.clozes:
         print(f"Cloze: {cloze.question()}")
     if entry.pronunciation:
@@ -204,6 +224,12 @@ def run_command(text, *, commands_only=False):
         return add_cloze(key) if key else False
     elif name == "/pronounce":
         return add_pronunciation(arg)
+    elif name == "/known" and re.match(r"^sync(?:\s+|$)", arg.strip()):
+        from .. import anki_known
+        return anki_known.run_sync_command(arg.strip()[4:].strip())
+    elif name == "/next":
+        from .. import anki_known
+        return anki_known.run_next_command(arg)
     elif name in ("/known", "/unlearn"):
         lang, words = split_command_words(arg, allow_file=False)
         lang = lang or tools.last_lang
@@ -214,9 +240,9 @@ def run_command(text, *, commands_only=False):
         except (sqlite3.Error, OSError) as e:
             print(f"Couldn't access the known-word list: {e}")
     elif name == "/mine":
-        from .subtitles import mine
-        lang, filename = split_language(arg)
-        return mine(lang or "es", filename)
+        from .mining import mine
+        lang, source = split_language(arg)
+        return mine(lang or tools.last_lang, source)
     elif name == "/save":
         flag, _, rest = arg.strip().partition(" ")
         reverse = flag == "--reverse"
@@ -273,14 +299,22 @@ def send_to_anki(arg):
     if not tools.cards:
         print("Not sent: the deck is empty.")
         return
-    rows = [(word, entry.back_html(), entry.source, lang)
-            for (word, lang), entry in tools.cards.items()]
+    from ..dictionary import editions
+    rows = [
+        (word, entry.back_html(), entry.source, lang)
+        if (dl := editions.source_def_lang(entry.source)) == "en"
+        else (word, entry.back_html(), entry.source, lang, dl)
+        for (word, lang), entry in tools.cards.items()
+    ]
     sounds = {key: entry.pronunciation for key, entry in tools.cards.items() if entry.pronunciation}
     media_dir = os.path.join(tools.DATA_DIR, "pronunciation")
+    context_media = {entry.context.media for entry in tools.cards.values() if entry.context and entry.context.media}
+    context_media_dir = os.path.join(tools.DATA_DIR, "mined-audio")
     try:
         result = anki_connect.send_cards(
             rows, deck_name, reverse, tools.legacy_guid_lang,
             pronunciations=sounds, media_dir=media_dir,
+            context_media=context_media, context_media_dir=context_media_dir,
         )
     except anki_connect.AnkiConnectError as e:
         print(f"Send failed: {e}. Your deck is still in memory.")

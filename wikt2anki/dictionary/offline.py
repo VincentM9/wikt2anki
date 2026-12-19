@@ -15,6 +15,7 @@ import time
 from contextlib import closing
 
 from ..paths import DEFAULT_DB
+from . import editions
 
 MAX_EXAMPLES = 2
 MAX_LEMMAS = 2
@@ -68,15 +69,51 @@ def valid_code(code):
     return isinstance(code, str) and bool(re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]+)*", code))
 
 
-_languages = {}  # db_path -> (connection, data version, local changes, codes)
+def has_column(db, table, column):
+    return any(row[1] == column for row in db.execute(f"PRAGMA table_info({table})"))
 
 
-def build(dump_path, db_path=DEFAULT_DB, langs=None, progress=None, *, on_built=None):
+def ensure_entries_schema(db):
+    """Create or migrate the `entries` table to include `def_lang` (defaulting old rows to 'en')."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entries'").fetchone():
+        db.execute("CREATE TABLE entries "
+                   "(word TEXT, word_lower TEXT, lang_code TEXT, "
+                   "def_lang TEXT NOT NULL DEFAULT 'en', pos TEXT, senses TEXT)")
+    elif not has_column(db, "entries", "def_lang"):
+        db.execute("ALTER TABLE entries ADD COLUMN def_lang TEXT NOT NULL DEFAULT 'en'")
+
+
+def ensure_dumps_schema(db):
+    """Create or migrate the `dumps` table to key rows by (lang_code, def_lang)."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dumps'").fetchone():
+        db.execute("CREATE TABLE dumps (lang_code TEXT, def_lang TEXT NOT NULL DEFAULT 'en', "
+                   "name TEXT, url TEXT, remote_modified TEXT, size INTEGER, "
+                   "installed_at TEXT, entries INTEGER, PRIMARY KEY (lang_code, def_lang))")
+    elif not has_column(db, "dumps", "def_lang"):
+        db.execute("CREATE TABLE dumps_new (lang_code TEXT, def_lang TEXT NOT NULL DEFAULT 'en', "
+                   "name TEXT, url TEXT, remote_modified TEXT, size INTEGER, "
+                   "installed_at TEXT, entries INTEGER, PRIMARY KEY (lang_code, def_lang))")
+        db.execute("INSERT OR REPLACE INTO dumps_new "
+                   "(lang_code, def_lang, name, url, remote_modified, size, installed_at, entries) "
+                   "SELECT lang_code, 'en', name, url, remote_modified, size, installed_at, entries "
+                   "FROM dumps")
+        db.execute("DROP TABLE dumps")
+        db.execute("ALTER TABLE dumps_new RENAME TO dumps")
+
+
+_languages = {}  # (db_path, def_lang) -> (connection, data version, local changes, codes)
+
+
+def build(dump_path, db_path=DEFAULT_DB, langs=None, progress=None, *, on_built=None,
+          def_lang="en"):
     """Read a wiktextract .jsonl(.gz) file and store the entries for `langs` (all if None).
 
     `progress(fraction_read, entries_kept)` is called regularly if given; otherwise
     progress is printed.
     """
+    def_lang = editions.normalize_def_lang(def_lang)
+    if not valid_code(def_lang):
+        raise ValueError(f"Invalid definition language code: {def_lang!r}")
     if langs is not None:
         langs = tuple(langs)
         if not langs or not all(map(valid_code, langs)):
@@ -84,24 +121,26 @@ def build(dump_path, db_path=DEFAULT_DB, langs=None, progress=None, *, on_built=
     os.makedirs(os.path.dirname(os.path.abspath(db_path)), exist_ok=True)
     with closing(sqlite3.connect(db_path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
-        result = _build(db, os.fspath(dump_path), langs, progress)
+        result = _build(db, os.fspath(dump_path), langs, progress, def_lang=def_lang)
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dumps'").fetchone():
+            ensure_dumps_schema(db)
             if langs:
-                db.executemany("DELETE FROM dumps WHERE lang_code = ?", [(code,) for code in langs])
+                db.executemany("DELETE FROM dumps WHERE lang_code = ? AND def_lang = ?",
+                               [(code, def_lang) for code in langs])
             else:
-                db.execute("DELETE FROM dumps")
+                db.execute("DELETE FROM dumps WHERE def_lang = ?", (def_lang,))
         if on_built:
             on_built(db, result[0])
         return result
 
 
-def _build(db, dump_path, langs, progress=None):
-    db.execute("CREATE TABLE IF NOT EXISTS entries "
-               "(word TEXT, word_lower TEXT, lang_code TEXT, pos TEXT, senses TEXT)")
+def _build(db, dump_path, langs, progress=None, *, def_lang="en"):
+    ensure_entries_schema(db)
     if langs:
-        db.executemany("DELETE FROM entries WHERE lang_code = ?", [(l,) for l in langs])
+        db.executemany("DELETE FROM entries WHERE lang_code = ? AND def_lang = ?",
+                       [(l, def_lang) for l in langs])
     else:
-        db.execute("DELETE FROM entries")
+        db.execute("DELETE FROM entries WHERE def_lang = ?", (def_lang,))
     # Indexes are much faster to create once at the end than to update on every insert.
     db.execute("DROP INDEX IF EXISTS by_word")
     db.execute("DROP INDEX IF EXISTS by_word_lower")
@@ -142,30 +181,35 @@ def _build(db, dump_path, langs, progress=None):
             if not senses:
                 continue
             word = d["word"]
-            rows.append((word, word.lower(), d.get("lang_code"), pos_name(d.get("pos", "")),
+            label = editions.edition_pos_name(d, pos_name)
+            rows.append((word, word.lower(), d.get("lang_code"), def_lang, label,
                          json.dumps(senses, ensure_ascii=False)))
             kept += 1
             included.add(d.get("lang_code"))
             if len(rows) >= 10000:
-                db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?)", rows)
+                db.executemany(
+                    "INSERT INTO entries (word, word_lower, lang_code, def_lang, pos, senses) "
+                    "VALUES (?, ?, ?, ?, ?, ?)", rows)
                 rows.clear()
     if not kept or (langs and set(langs) - included):
         missing = ", ".join(sorted(set(langs or ()) - included)) or "any language"
         raise ValueError(f"No usable entries for {missing}; database not updated.")
-    db.executemany("INSERT INTO entries VALUES (?, ?, ?, ?, ?)", rows)
+    db.executemany(
+        "INSERT INTO entries (word, word_lower, lang_code, def_lang, pos, senses) "
+        "VALUES (?, ?, ?, ?, ?, ?)", rows)
     if progress:
         progress(1.0, kept)
     else:
         print(f"\r  100.0% read, {kept:,} entries kept, {time.time() - start:.0f}s. "
               "Indexing...", flush=True)
-    db.execute("CREATE INDEX by_word ON entries (lang_code, word)")
-    db.execute("CREATE INDEX by_word_lower ON entries (lang_code, word_lower)")
+    db.execute("CREATE INDEX by_word ON entries (lang_code, def_lang, word)")
+    db.execute("CREATE INDEX by_word_lower ON entries (lang_code, def_lang, word_lower)")
     if skipped_lang:
         noun = "entry" if skipped_lang == 1 else "entries"
         print(f"Skipped {skipped_lang:,} {noun} with an invalid language code.",
               file=sys.stderr)
-    counts = db.execute("SELECT lang_code, COUNT(*) FROM entries GROUP BY lang_code "
-                        "ORDER BY COUNT(*) DESC LIMIT 10").fetchall()
+    counts = db.execute("SELECT lang_code, COUNT(*) FROM entries WHERE def_lang = ? "
+                        "GROUP BY lang_code ORDER BY COUNT(*) DESC LIMIT 10", (def_lang,)).fetchall()
     return kept, counts
 
 
@@ -189,7 +233,8 @@ def connect(db_path=DEFAULT_DB):
         db = sqlite3.connect(db_path, check_same_thread=False, factory=_Connection)
         db.identity = identity
         _connections[db_path] = db
-        _languages.pop(db_path, None)
+        for key in [k for k in _languages if k == db_path or (isinstance(k, tuple) and k[0] == db_path)]:
+            _languages.pop(key, None)
     return db
 
 
@@ -206,32 +251,68 @@ def language_name(code):
     return LANGUAGE_NAMES.get(code, code)
 
 
-def languages(db_path=DEFAULT_DB):
-    """Language codes in the database, e.g. ["en", "fr"]. Cached per database."""
+def languages(db_path=DEFAULT_DB, def_lang=None):
+    """Language codes in the database, e.g. ["en", "fr"]. Cached per database and edition."""
     db = connect(db_path)
+    def_key = editions.normalize_def_lang(def_lang) if def_lang is not None else None
+    cache_key = (db_path, def_key)
     version = db.execute("PRAGMA data_version").fetchone()[0]
     key = (db, version, db.total_changes)
-    cached = _languages.get(db_path)
+    cached = _languages.get(cache_key)
     if not cached or cached[:3] != key or db.in_transaction:
-        rows = db.execute("SELECT DISTINCT lang_code FROM entries").fetchall()
+        has_def = has_column(db, "entries", "def_lang")
+        if def_key is None:
+            rows = db.execute("SELECT DISTINCT lang_code FROM entries").fetchall()
+        elif has_def:
+            rows = db.execute("SELECT DISTINCT lang_code FROM entries WHERE def_lang = ?",
+                              (def_key,)).fetchall()
+        elif def_key == "en":
+            rows = db.execute("SELECT DISTINCT lang_code FROM entries").fetchall()
+        else:
+            rows = []
         codes = sorted(code for (code,) in rows if valid_code(code))
         if not db.in_transaction:
-            _languages[db_path] = (*key, codes)
+            _languages[cache_key] = (*key, codes)
         return codes.copy()
     return cached[3].copy()
 
 
+def language_pairs(db_path=DEFAULT_DB):
+    """Sorted (word_lang, def_lang) pairs present in the database."""
+    db = connect(db_path)
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entries'").fetchone():
+        return []
+    if has_column(db, "entries", "def_lang"):
+        rows = db.execute("SELECT DISTINCT lang_code, def_lang FROM entries").fetchall()
+    else:
+        rows = [(c, "en") for (c,) in db.execute("SELECT DISTINCT lang_code FROM entries").fetchall()]
+    return sorted((code, dl) for code, dl in rows if valid_code(code) and valid_code(dl))
+
+
 def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAULT_DB,
-                      follow_forms=True):
+                      follow_forms=True, def_lang="en"):
     """Offline twin of wiktionary.fetch_definitions: [(part_of_speech, definition, [examples])]."""
     if max_defs <= 0:
         return []
+    def_lang = editions.normalize_def_lang(def_lang)
     db = connect(db_path)
-    rows = db.execute("SELECT pos, senses FROM entries WHERE lang_code = ? AND word = ? "
-                      "ORDER BY rowid", (lang, word)).fetchall()
-    if not rows:  # fall back to a different capitalisation, e.g. "haus" -> "Haus"
-        rows = db.execute("SELECT pos, senses FROM entries WHERE lang_code = ? AND word_lower = ? "
-                          "ORDER BY rowid", (lang, word.lower())).fetchall()
+    has_def = has_column(db, "entries", "def_lang")
+    if not has_def and def_lang != "en":
+        return []
+    if has_def:
+        rows = db.execute(
+            "SELECT pos, senses FROM entries WHERE lang_code = ? AND def_lang = ? AND word = ? "
+            "ORDER BY rowid", (lang, def_lang, word)).fetchall()
+        if not rows:  # fall back to a different capitalisation, e.g. "haus" -> "Haus"
+            rows = db.execute(
+                "SELECT pos, senses FROM entries WHERE lang_code = ? AND def_lang = ? "
+                "AND word_lower = ? ORDER BY rowid", (lang, def_lang, word.lower())).fetchall()
+    else:
+        rows = db.execute("SELECT pos, senses FROM entries WHERE lang_code = ? AND word = ? "
+                          "ORDER BY rowid", (lang, word)).fetchall()
+        if not rows:
+            rows = db.execute("SELECT pos, senses FROM entries WHERE lang_code = ? AND word_lower = ? "
+                              "ORDER BY rowid", (lang, word.lower())).fetchall()
     results, seen = [], set()
     lemmas = []
     seen_lemmas = {word.casefold()}
@@ -259,7 +340,7 @@ def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAUL
     if follow_forms and results and all_form_of and lemmas:
         for lemma in lemmas[:MAX_LEMMAS]:
             for pos, gloss, exs in fetch_definitions(
-                lemma, lang, max_defs, examples, db_path, follow_forms=False
+                lemma, lang, max_defs, examples, db_path, follow_forms=False, def_lang=def_lang
             ):
                 label = f"{pos} — {lemma}" if pos else lemma
                 results.append((label, gloss, exs))

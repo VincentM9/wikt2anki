@@ -175,11 +175,53 @@ def format_source(source):
     return _format_link(source, "Wiktionary" if is_wiktionary else None)
 
 
+MINE_MEDIA_RE = re.compile(r"mine-[0-9a-f]{64}\.(ogg|wav|mp3|flac)")
+
+
 @dataclass(frozen=True)
-class SubtitleCue:
+class SourceContext:
     filename: str
     timestamp: str
     text: str
+    start: int | None = None
+    end: int | None = None
+    url: str = ""
+    media: str = ""
+
+    def __post_init__(self):
+        if not all(isinstance(v, str) for v in (self.filename, self.timestamp, self.text, self.url, self.media)):
+            raise ValueError("invalid source context metadata")
+        if self.start is not None or self.end is not None:
+            if (type(self.start) is not int or type(self.end) is not int
+                    or not 0 <= self.start < self.end <= len(self.text)):
+                raise ValueError("invalid source context word span")
+        if self.media and not MINE_MEDIA_RE.fullmatch(self.media):
+            raise ValueError("invalid mined clip filename")
+
+    def sentence_html(self):
+        if self.start is not None and self.end is not None:
+            return (html.escape(self.text[:self.start])
+                    + "<b>" + html.escape(self.text[self.start:self.end]) + "</b>"
+                    + html.escape(self.text[self.end:]))
+        return html.escape(self.text)
+
+    def render_html(self):
+        meta_parts = []
+        if self.url and _is_http_url(self.url):
+            meta_parts.append(_format_link(self.url, self.filename or self.url))
+        elif self.filename:
+            meta_parts.append(html.escape(self.filename))
+        if self.timestamp:
+            meta_parts.append(html.escape(self.timestamp))
+        meta = " · ".join(meta_parts)
+        if self.media:
+            sound = f"[sound:{self.media}]"
+            meta = f"{meta} · {sound}" if meta else sound
+        return (f"<blockquote class='example context'>{self.sentence_html()}<br>"
+                f"<small class='meta'>{meta}</small></blockquote>")
+
+
+SubtitleCue = SourceContext
 
 
 @dataclass(frozen=True)
@@ -254,7 +296,7 @@ class CardEntry:
     source: str
     # One-based positions in dictionary order. An empty tuple includes every sense.
     selected: tuple[int, ...] = ()
-    context: SubtitleCue | None = None
+    context: SourceContext | None = None
     clozes: tuple[Cloze, ...] = ()
     pronunciation: Pronunciation | None = None
 
@@ -276,9 +318,7 @@ class CardEntry:
         else:
             back = format_back(self.included_definitions())
         if self.context:
-            cue = self.context
-            back += (f"<blockquote class='example context'>{html.escape(cue.text)}<br>"
-                     f"<small class='meta'>{html.escape(cue.filename)} · {html.escape(cue.timestamp)}</small></blockquote>")
+            back += self.context.render_html()
         return back
 
 
@@ -307,6 +347,12 @@ def stable_id(name):
     return int(hashlib.sha1(name.encode()).hexdigest()[:8], 16) | (1 << 30)
 
 
+def language_tag(lang):
+    """Anki tag naming a note's word language, e.g. wikt2anki::es. Lets /known sync tell
+    which language a wikt2anki note is in (the Word and Source fields don't say)."""
+    return f"wikt2anki::{lang}"
+
+
 def _fronts(cards, default_lang="en"):
     rows = list(cards)
     languages = {}
@@ -323,6 +369,14 @@ def _guid(genanki, *parts):
     if any("__" in part or part.startswith("_") or part.endswith("_") for part in parts):
         return genanki.guid_for(json.dumps(parts).encode().hex())
     return genanki.guid_for(*parts)
+
+
+def note_guid(genanki, deck_name, word, lang, legacy_guid_lang="en", def_lang="en"):
+    """Compute a note GUID. English-definition GUIDs stay byte-identical to pre-edition releases."""
+    if not def_lang or def_lang == "en":
+        return (_guid(genanki, deck_name, word) if lang == legacy_guid_lang
+                else _guid(genanki, deck_name, word, lang))
+    return genanki.guid_for(json.dumps([deck_name, word, lang, f"defs:{def_lang}"]).encode().hex())
 
 
 WORD_FIELDS = ("Word", "Definition", "Source")
@@ -352,7 +406,7 @@ def word_model_templates(reverse=False):
 
 
 def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en", *, clozes=None,
-               pronunciations=None, media_dir=None):
+               pronunciations=None, media_dir=None, context_media=None, context_media_dir=None):
     import genanki
 
     model = genanki.Model(
@@ -377,9 +431,10 @@ def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en",
             css=CARD_CSS,
         )
     media = set()
-    for word, back, source, lang, front in _fronts(cards, legacy_guid_lang):
-        guid = (_guid(genanki, deck_name, word) if lang == legacy_guid_lang
-                else _guid(genanki, deck_name, word, lang))
+    raw_rows = list(cards)
+    def_langs = [row[4] if len(row) >= 5 and row[4] else "en" for row in raw_rows]
+    for (word, back, source, lang, front), def_lang in zip(_fronts(raw_rows, legacy_guid_lang), def_langs):
+        guid = note_guid(genanki, deck_name, word, lang, legacy_guid_lang, def_lang=def_lang)
         source_html = format_source(source)
         pronunciation = (pronunciations or {}).get((word, lang))
         if pronunciation:
@@ -390,12 +445,20 @@ def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en",
             model=model,
             fields=[front, back, source_html],
             guid=guid,
+            tags=[language_tag(lang)],
         ))
         for deletion in (clozes or {}).get((word, lang), ()):
             cloze_guid = genanki.guid_for(guid, "cloze", deletion.sentence,
                                          str(deletion.start), str(deletion.end))
             deck.add_note(genanki.Note(model=cloze_model, guid=cloze_guid,
-                                       fields=[deletion.markup(), back, source_html]))
+                                       fields=[deletion.markup(), back, source_html],
+                                       tags=[language_tag(lang)]))
+    if context_media and context_media_dir is not None:
+        for name in context_media:
+            if isinstance(name, str) and MINE_MEDIA_RE.fullmatch(name):
+                clip_path = Path(context_media_dir, name)
+                if clip_path.is_file():
+                    media.add(str(clip_path))
     package = genanki.Package(deck)
 
     # A missing recording or an interrupted export must leave any previous deck usable.

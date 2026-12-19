@@ -72,7 +72,131 @@ _SKIP_TAGS = frozenset({"script", "style", "noscript", "template"})
 _SUB_TIMING = re.compile(
     r"^(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}(?:\s+.*)?$"
 )
+_SUB_TIMING_CAP = re.compile(
+    r"^((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})\s*-->\s*((?:\d{1,2}:)?\d{2}:\d{2}[.,]\d{3})(?:\s+.*)?$"
+)
 _INLINE_TAG = re.compile(r"<[^>]*>|\{\\[^}]*\}")
+
+
+def _parse_stamp_seconds(stamp: str) -> float | None:
+    parts = stamp.strip().replace(",", ".").split(":")
+    try:
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+    except ValueError:
+        return None
+    return None
+
+
+def _collapse_cues(cues: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    for cue in cues:
+        text = cue["text"]
+        if not text:
+            continue
+        if out and text == out[-1]["text"]:
+            out[-1]["end"] = max(out[-1]["end"], cue["end"])
+            continue
+        if out and text.startswith(out[-1]["text"] + " "):
+            out[-1]["text"] = text
+            out[-1]["end"] = max(out[-1]["end"], cue["end"])
+            continue
+        out.append(dict(cue))
+    return out
+
+
+def subtitles_to_cues(raw: str) -> list[dict]:
+    """Extract timed cues ``{"start": float, "end": float, "text": str}`` from SRT/VTT/ASS/SSA."""
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    cues: list[dict] = []
+    if re.search(r"^\[Events\]|^Dialogue:", normalized, re.M | re.I):
+        start_idx, end_idx, text_idx = 1, 2, 9
+        in_events = False
+        for raw_line in normalized.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                in_events = line.lower() == "[events]"
+                continue
+            if not in_events:
+                continue
+            if line.lower().startswith("format:"):
+                cols = [c.strip().lower() for c in line.split(":", 1)[1].split(",")]
+                if "start" in cols:
+                    start_idx = cols.index("start")
+                if "end" in cols:
+                    end_idx = cols.index("end")
+                if "text" in cols:
+                    text_idx = cols.index("text")
+                continue
+            if line.lower().startswith("dialogue:"):
+                payload = line.split(":", 1)[1]
+                parts = payload.split(",", text_idx)
+                if len(parts) <= text_idx:
+                    continue
+                s = _parse_stamp_seconds(parts[start_idx])
+                e = _parse_stamp_seconds(parts[end_idx])
+                if s is None or e is None:
+                    continue
+                text = parts[text_idx].replace("\\N", " ").replace("\\n", " ").replace("\\h", " ")
+                text = html.unescape(_INLINE_TAG.sub("", text))
+                text = " ".join(text.split())
+                if text:
+                    cues.append({"start": round(s, 3), "end": round(e, 3), "text": text})
+        return _collapse_cues(cues)
+
+    raw_lines = normalized.split("\n")
+    skip_block = False
+    in_header = True
+    i = 0
+    while i < len(raw_lines):
+        stripped = raw_lines[i].strip()
+        if not stripped:
+            skip_block = False
+            in_header = False
+            i += 1
+            continue
+        if skip_block:
+            i += 1
+            continue
+        upper = stripped.upper()
+        if in_header and (
+            upper.startswith("WEBVTT")
+            or upper.startswith("KIND:")
+            or upper.startswith("LANGUAGE:")
+            or upper.startswith("NOTE")
+            or upper.startswith("STYLE")
+            or upper.startswith("REGION")
+        ):
+            if upper.startswith(("NOTE", "STYLE", "REGION")):
+                skip_block = True
+            i += 1
+            continue
+        if upper.startswith(("NOTE ", "NOTE\t", "STYLE", "REGION")) or upper == "NOTE":
+            skip_block = True
+            i += 1
+            continue
+        in_header = False
+        match = _SUB_TIMING_CAP.match(stripped)
+        if not match:
+            i += 1
+            continue
+        s = _parse_stamp_seconds(match.group(1))
+        e = _parse_stamp_seconds(match.group(2))
+        i += 1
+        text_lines = []
+        while i < len(raw_lines) and raw_lines[i].strip():
+            cleaned = html.unescape(_INLINE_TAG.sub("", raw_lines[i].strip()))
+            cleaned = " ".join(cleaned.split())
+            if cleaned:
+                text_lines.append(cleaned)
+            i += 1
+        if s is not None and e is not None and text_lines:
+            cues.append({"start": round(s, 3), "end": round(e, 3), "text": " ".join(text_lines)})
+    return _collapse_cues(cues)
 
 
 def decode_text(data: bytes) -> str:
@@ -413,8 +537,9 @@ def extract_file(
         text, truncated = _cap_text(decode_text(file_path.read_bytes()))
         return {"title": None, "text": text, "truncated": truncated}
     if kind == "subtitle":
-        text, truncated = _cap_text(subtitles_to_text(decode_text(file_path.read_bytes())))
-        return {"title": None, "text": text, "truncated": truncated}
+        raw_sub = decode_text(file_path.read_bytes())
+        text, truncated = _cap_text(subtitles_to_text(raw_sub))
+        return {"title": None, "text": text, "truncated": truncated, "cues": subtitles_to_cues(raw_sub)}
     if kind == "html":
         title, text = html_to_text(decode_text(file_path.read_bytes()))
         text, truncated = _cap_text(text)
@@ -424,16 +549,16 @@ def extract_file(
     if kind == "epub":
         return extract_epub(file_path)
     if kind == "audio":
-        from .transcribe import transcribe_in_child
+        from .transcribe import transcribe_segments_in_child
 
-        text = transcribe_in_child(
+        res = transcribe_segments_in_child(
             file_path,
             language=language,
             model_name=model_name,
             model_cache=model_cache,
         )
-        text, truncated = _cap_text(text)
-        return {"title": None, "text": text, "truncated": truncated}
+        text, truncated = _cap_text(res["text"])
+        return {"title": None, "text": text, "truncated": truncated, "segments": res["segments"]}
     raise ValueError(f"unsupported file kind: {kind!r}")
 
 
@@ -582,8 +707,25 @@ def run_extract(
 
     text, truncated = _cap_text(data["text"], extra_truncated=bool(data.get("truncated")))
     title = data.get("title")
-    return {"title": title if isinstance(title, str) and title.strip() else None,
-            "text": text, "truncated": truncated}
+    out = {"title": title if isinstance(title, str) and title.strip() else None,
+           "text": text, "truncated": truncated}
+    for key in ("segments", "cues"):
+        raw_items = data.get(key)
+        if isinstance(raw_items, list):
+            clean = []
+            for item in raw_items:
+                if (isinstance(item, dict)
+                        and isinstance(item.get("start"), (int, float))
+                        and isinstance(item.get("end"), (int, float))
+                        and isinstance(item.get("text"), str)
+                        and item["text"].strip()):
+                    clean.append({
+                        "start": max(0.0, float(item["start"])),
+                        "end": max(0.0, float(item["end"])),
+                        "text": item["text"].strip(),
+                    })
+            out[key] = clean
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -297,6 +297,7 @@ def fetch_captions(url: str, store: downloads.DownloadStore, *, language: str = 
             size_bytes=size_bytes,
             text=extracted["text"],
             truncated=bool(extracted.get("truncated")),
+            cues=extracted.get("cues") or [],
         )
         return store.register(record)
     except Exception:

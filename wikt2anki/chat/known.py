@@ -68,3 +68,8 @@ def vocabulary(lang, words=(), *, remove=False):
                            [(lang, normalized(word), word) for word in words])
         return dict(db.execute("SELECT normalized, word FROM known WHERE lang=? ORDER BY normalized",
                                (lang,)))
+
+
+def known_words(lang):
+    """Return the set of normalized known words for `lang`."""
+    return set(vocabulary(lang))

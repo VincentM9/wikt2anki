@@ -80,6 +80,7 @@ jobs:
           python run.py chat --help
           python run.py deck --help
           python run.py dictionary --help
+          python run.py addon --help
           python run.py chat.py --help        # the old script names still work
           python run.py make_deck.py --help
           python run.py offline.py --help

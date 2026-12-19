@@ -6,6 +6,7 @@ installing requirements.txt first if needed. Works on Linux, macOS and Windows.
     python run.py gui                         # desktop GUI (installs requirements-gui.txt)
     python run.py deck hello world            # make a deck from a word list
     python run.py dictionary download es      # the offline dictionary
+    python run.py addon                       # build the Anki add-on (.ankiaddon)
     python run.py -m unittest discover tests  # anything else is passed to Python
     python run.py                             # set up only
 
@@ -31,7 +32,7 @@ STAMP = os.path.join(VENV, ".requirements-installed")
 GUI_REQUIREMENTS = os.path.join(HERE, "requirements-gui.txt")
 GUI_STAMP = os.path.join(VENV, ".requirements-gui-installed")
 # wikt2anki's commands, and the script names they had before the code moved into wikt2anki/.
-COMMANDS = {"chat", "gui", "deck", "dictionary", "chat.py", "make_deck.py", "offline.py"}
+COMMANDS = {"chat", "gui", "deck", "dictionary", "addon", "chat.py", "make_deck.py", "offline.py"}
 if os.name == "nt":
     VENV_PYTHON = os.path.join(VENV, "Scripts", "python.exe")
 else:
