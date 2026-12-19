@@ -347,5 +347,31 @@ class OutputRouterTests(unittest.TestCase):
         self.assertEqual(original.getvalue(), "unscoped\n")
 
 
+class CanPromptTests(unittest.TestCase):
+    def test_terminal_frontend_follows_stdin_isatty(self):
+        for is_tty in (True, False):
+            with self.subTest(is_tty=is_tty), patch.object(sys.stdin, "isatty", return_value=is_tty):
+                self.assertEqual(ui.can_prompt(), is_tty)
+
+    def test_non_terminal_frontend_defaults_true_unless_overridden(self):
+        class BasicFrontend:
+            pass
+
+        class CustomFrontend:
+            def __init__(self, allowed):
+                self._allowed = allowed
+
+            def can_prompt(self):
+                return self._allowed
+
+        with patch.object(sys.stdin, "isatty", return_value=False):
+            with ui.frontend(BasicFrontend()):
+                self.assertTrue(ui.can_prompt())
+            with ui.frontend(CustomFrontend(False)):
+                self.assertFalse(ui.can_prompt())
+            with ui.frontend(CustomFrontend(True)):
+                self.assertTrue(ui.can_prompt())
+
+
 if __name__ == "__main__":
     unittest.main()

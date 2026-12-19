@@ -33,6 +33,7 @@ HELP = """Commands (these don't use the AI, so they're instant and free):
   /send [DECK]    send to running Anki via AnkiConnect (/send --reverse NAME for reverse cards)
   /languages      show downloaded dictionary languages and whether they're up to date
   /download LANG  download a language for offline lookups:  /download es  /download Galician
+  /downloads [ask|auto]  show download mode/files, or skip approval for this session
   /update [LANG]  update all downloaded languages, or only some:  /update es fr
   /update app     update wikt2anki itself from GitHub
   /history        list previous chats and their opening messages
@@ -191,6 +192,8 @@ def run_command(text, *, commands_only=False):
         return len(tools.cards) != before
     elif name == "/auto":
         configure_auto(arg)
+    elif name == "/downloads":
+        configure_downloads(arg)
     elif name == "/preview":
         preview_card(arg)
     elif name == "/keep":
@@ -302,6 +305,33 @@ def configure_auto(arg):
     state = "on" if providers.auto_continue else "off"
     print(f"Auto-continue is {state}."
           + ("" if providers.auto_continue else " Use /auto on to resume automatic continuation."))
+
+
+def configure_downloads(arg):
+    from ..web import downloads as web_downloads, sandbox as web_sandbox
+
+    store = tools.get_downloads()
+    value = arg.strip().lower()
+    if value == "auto":
+        store.auto_approve = True
+        print("Downloads approval: auto (for this session only).")
+        return
+    if value == "ask":
+        store.auto_approve = False
+        print("Downloads approval: ask before every download.")
+        return
+    if value:
+        print("Usage: /downloads [ask|auto]")
+        return
+    print(web_sandbox.format_status())
+    mode = "auto" if store.auto_approve else "ask"
+    print(f"Downloads approval: {mode}")
+    if not store.records:
+        print("No downloads this session.")
+        return
+    for rec in store.records.values():
+        size = web_downloads.format_size(rec.size_bytes)
+        print(f"  {rec.id}  {rec.kind:<9}  {size:>10}  {rec.url}")
 
 
 def add_pronunciation(arg):

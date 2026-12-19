@@ -202,6 +202,7 @@ def chat(api=None, client=None, run_turn=None, provider="commands", model=None, 
          system="", window=None):
     """Read commands and optional model requests until the user quits."""
     providers.auto_continue = False
+    tools.get_downloads().auto_approve = False
     commands_only = run_turn is None
     edits = EditHistory()
     messages = []
@@ -515,8 +516,12 @@ def set_dictionary(parser, path):
 
 @contextmanager
 def session(args, client=None, *, interactive=None):
-    """Share draft and transcript handling between command-only and AI sessions."""
+    """Share draft, transcript and download sandbox handling across chat sessions."""
+    from ..web import downloads as web_downloads
+
     is_interactive = (sys.stdin.isatty() and sys.stdout.isatty()) if interactive is None else interactive
+    web_downloads.cleanup_stale_sandboxes(os.path.join(DATA_DIR, "downloads"))
+    tools.reset_downloads(DATA_DIR)
     tools.draft = start_draft(args, is_interactive)
     try:
         keys = [os.environ.get(env) for env, _ in PROVIDERS.values() if env]
@@ -530,6 +535,7 @@ def session(args, client=None, *, interactive=None):
             finally:
                 transcript.record("session_end", deck_words=len(tools.cards), unsaved=tools.unsaved)
     finally:
+        tools.close_downloads()
         tools.draft = None
         tools.last_export = None
 

@@ -44,6 +44,20 @@ jobs:
           python run.py 2>&1 | tee again.log
           ! grep -q -e "Creating virtual environment" -e "Installing requirements" again.log
 
+      - name: Install bubblewrap (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # GitHub's Ubuntu 24.04 runners may restrict unprivileged user namespaces via AppArmor.
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Check OS sandbox is available
+        run: |
+          python run.py -c "import sys; from wikt2anki.web import sandbox; s = sandbox.status(); print(s); sys.exit(0 if s.available else 1)"
+
       - name: Unit tests
         run: python run.py -m unittest discover tests -v
 

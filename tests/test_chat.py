@@ -88,7 +88,8 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual({t["function"]["name"] for t in sent["tools"]},
                          {"lookup_words", "create_cards", "remove_words", "list_words", "save_deck",
                           "word_frequency", "common_words", "add_common_words", "add_words_from_text",
-                          "web_search", "read_web_page"})
+                          "web_search", "read_web_page",
+                          "download_file", "get_video_captions", "read_download"})
 
     def test_claude_loop_mirrors_history_and_shows_refusals(self):
         call = NS(type="tool_use", id="call_1", name="list_words", input={})
