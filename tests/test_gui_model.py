@@ -474,3 +474,41 @@ class GuiModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SqliteConnectionTests(unittest.TestCase):
+    def test_list_saved_drafts_closes_its_connection(self):
+        import sqlite3
+        from wikt2anki.gui import model
+
+        opened = []
+        real_connect = sqlite3.connect
+
+        def tracking_connect(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            opened.append(connection)
+            return connection
+
+        with tempfile.TemporaryDirectory() as folder:
+            draft = drafts.Draft(folder)
+            draft.save({("hola", "es"): _entry("hola")}, [("hola", "es")], "es", "en", True)
+            with patch.object(model.sqlite3, "connect", tracking_connect):
+                rows = model.list_saved_drafts(folder)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(len(opened), 1)
+            with self.assertRaises(sqlite3.ProgrammingError):  # closed connections reject queries
+                opened[0].execute("SELECT 1")
+
+    def test_no_sqlite_connection_is_left_open_by_a_with_block(self):
+        # `with sqlite3.connect(...)` commits but doesn't close, which locks files on Windows.
+        import re
+        root = Path(__file__).resolve().parent.parent
+        pattern = re.compile(r"with\s+sqlite3\.connect\(")
+        offenders = [
+            f"{path.relative_to(root)}:{number}"
+            for folder in ("wikt2anki", "tests")
+            for path in sorted((root / folder).rglob("*.py"))
+            for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1)
+            if pattern.search(line) and not line.lstrip().startswith("#")
+        ]
+        self.assertEqual(offenders, [])

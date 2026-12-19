@@ -8,7 +8,7 @@ be tested directly with ``unittest``.
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 import contextvars
 from dataclasses import dataclass, field
 import html
@@ -300,7 +300,8 @@ def list_saved_drafts(data_dir: str | Path) -> list[tuple[str, int, int, str]]:
     if not db_path.is_file():
         return []
     try:
-        with sqlite3.connect(db_path) as db:
+        # `with connect()` only commits; close too, or Windows keeps the file locked.
+        with closing(sqlite3.connect(db_path)) as db:
             if not db.execute("SELECT 1 FROM sqlite_master WHERE name='drafts'").fetchone():
                 return []
             rows = db.execute(
