@@ -168,7 +168,6 @@ class BuilderTests(unittest.TestCase):
         argv = sandbox.build_seatbelt_argv(["/usr/bin/python3", "-V"], profile_offline)
         self.assertEqual(argv[:4], ["/usr/bin/sandbox-exec", "-p", profile_offline, "--"])
 
-    @unittest.skipIf(os.name == "nt", "Seatbelt profiles hold macOS (POSIX) paths")
     def test_property_seatbelt_path_quoting(self):
         tricky_paths = [
             '/tmp/simple',
@@ -208,7 +207,8 @@ class BuilderTests(unittest.TestCase):
                     network=False,
                     extra_ro_paths=(),
                 )
-                self.assertIn(quoted, profile)
+                # The profile names resolved paths (/tmp is /private/tmp on macOS).
+                self.assertIn(sandbox.quote_sbpl(os.path.realpath(raw)), profile)
 
     def test_windows_capabilities_and_env_block(self):
         self.assertEqual(sandbox.windows_capabilities(False), [])
@@ -663,8 +663,12 @@ class RealSandboxTests(unittest.TestCase):
             "    print('LEAK_HOME_ENV', sandbox_home)\n"
             "    sys.exit(2)\n"
             "# Real home directory may exist only as an empty synthetic parent leading to the package.\n"
-            "if os.path.isdir(real_home):\n"
-            "    entries = os.listdir(real_home)\n"
+            "# Seatbelt refuses to list it at all, which also counts as blocked.\n"
+            "try:\n"
+            "    entries = os.listdir(real_home) if os.path.isdir(real_home) else []\n"
+            "except OSError:\n"
+            "    entries = []\n"
+            "if entries:\n"
             "    for e in entries:\n"
             "        if e.startswith('.'):\n"
             "            print('LEAK_HOME_DOTFILE', e)\n"
