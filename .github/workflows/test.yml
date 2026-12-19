@@ -44,6 +44,27 @@ jobs:
           python run.py 2>&1 | tee again.log
           ! grep -q -e "Creating virtual environment" -e "Installing requirements" again.log
 
+      - name: Install bubblewrap (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          # GitHub's Ubuntu 24.04 runners may restrict unprivileged user namespaces via AppArmor.
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Check OS sandbox is available
+        run: |
+          python run.py -c "import sys; from wikt2anki.web import sandbox; s = sandbox.status(); print(s); sys.exit(0 if s.available else 1)"
+
+      - name: Show macOS sandbox denials
+        if: failure() && runner.os == 'macOS'
+        run: |
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "Sandbox:" AND (eventMessage CONTAINS "python" OR eventMessage CONTAINS "sandbox-exec")' | head -n 60 || true
+          for f in $(ls -t ~/Library/Logs/DiagnosticReports/*python* ~/Library/Logs/DiagnosticReports/*Python* 2>/dev/null | head -n 1); do echo "== $f"; head -c 6000 "$f"; echo; done
+          python run.py -c "import subprocess, sys; from wikt2anki.web import sandbox; inner = [sys.executable, '-I', '-c', 'print(1)']; p = subprocess.run(sandbox.build_seatbelt_argv(inner, sandbox.build_seatbelt_profile(inner)), capture_output=True, text=True); print('print(1):', p.returncode, p.stdout, p.stderr[-3000:])"
+
       - name: Unit tests
         run: python run.py -m unittest discover tests -v
 

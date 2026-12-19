@@ -84,6 +84,8 @@ you> save it as fruit.apkg
 
 You can paste a paragraph and ask for cards for the hard words, ask for words on a topic or level, or ask it to write your own question-and-answer cards. The AI can also check how common words are and search the web.
 
+It can download public-domain books, PDFs, subtitles, video captions and audio clips into a temporary folder to read them. It asks before each download; `/downloads auto` stops asking for the rest of the session. Transcribing audio runs locally and downloads speech recognition (about 450 MB with the model) the first time, after you approve. Downloads are read inside the operating system's sandbox (bubblewrap on Linux, which you may need to install with `sudo apt install bubblewrap`; built in on macOS and Windows). If it isn't available, the app asks before using weaker protection.
+
 ### Which AI to use
 
 | Provider | Cost | Get a key |
@@ -121,6 +123,7 @@ python run.py chat --commands-only
 | `/cloze fr: pomme` | Make a fill-in-the-blank card |
 | `/pronounce es: casa` | Add pronunciation and audio |
 | `/known es: casa` | Remember words you already know |
+| `/downloads` | Show or set download approval (`ask` / `auto`) and list session files |
 | `/help` | Show every command |
 
 Your deck is saved as a draft while you work. Next time, the chat offers to pick up where you left off (or use `--resume`). Type `quit` to leave.

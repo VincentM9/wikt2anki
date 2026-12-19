@@ -115,6 +115,17 @@ def is_terminal() -> bool:
     return isinstance(_frontend.get(), TerminalFrontend)
 
 
+def can_prompt() -> bool:
+    """Return True when the active frontend can answer an interactive prompt."""
+    active = _frontend.get()
+    if isinstance(active, TerminalFrontend):
+        return bool(sys.stdin.isatty())
+    handler = getattr(active, "can_prompt", None)
+    if handler is not None:
+        return bool(handler())
+    return True
+
+
 def set_frontend(obj):
     """Install a UI frontend for the current context and return the reset token."""
     return _frontend.set(obj)
