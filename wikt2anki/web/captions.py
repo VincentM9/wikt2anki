@@ -25,10 +25,8 @@ CAPTIONS_TIMEOUT = 120
 _PACKAGE_ROOT = str(Path(__file__).resolve().parents[2])
 
 CAPTIONS_BOOTSTRAP = (
-    "import sys; "
-    "root = sys.argv.pop(1); "
-    "sys.path.insert(0, root); "
-    "from wikt2anki.web import captions, extract; "
+    extract.PACKAGE_IMPORT
+    + "from wikt2anki.web import captions, extract; "
     "extract.apply_limits(sys.argv.pop(1)); "
     "raise SystemExit(captions.main(sys.argv[1:]))"
 )

@@ -44,11 +44,20 @@ _PACKAGE_ROOT = str(Path(__file__).resolve().parents[2])
 
 # Executed under `python -I`, which ignores cwd and PYTHONPATH so planted files in the
 # sandbox directory cannot shadow stdlib or package imports.
-BOOTSTRAP = (
-    "import sys; "
+# Load the wikt2anki package straight from its own folder. Putting the repo root
+# on sys.path would need the sandbox to let the child list the repo root, which
+# the Windows AppContainer (rightly) does not.
+PACKAGE_IMPORT = (
+    "import sys, importlib.util as _u; "
     "root = sys.argv.pop(1); "
-    "sys.path.insert(0, root); "
-    "from wikt2anki.web import extract; "
+    "_d = root + '/wikt2anki'; "
+    "_s = _u.spec_from_file_location('wikt2anki', _d + '/__init__.py', submodule_search_locations=[_d]); "
+    "_m = _u.module_from_spec(_s); sys.modules['wikt2anki'] = _m; _s.loader.exec_module(_m); "
+)
+
+BOOTSTRAP = (
+    PACKAGE_IMPORT
+    + "from wikt2anki.web import extract; "
     "extract.apply_limits(sys.argv.pop(1)); "
     "raise SystemExit(extract.main(sys.argv[1:]))"
 )

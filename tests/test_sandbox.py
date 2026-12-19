@@ -168,6 +168,7 @@ class BuilderTests(unittest.TestCase):
         argv = sandbox.build_seatbelt_argv(["/usr/bin/python3", "-V"], profile_offline)
         self.assertEqual(argv[:4], ["/usr/bin/sandbox-exec", "-p", profile_offline, "--"])
 
+    @unittest.skipIf(os.name == "nt", "Seatbelt profiles hold macOS (POSIX) paths")
     def test_property_seatbelt_path_quoting(self):
         tricky_paths = [
             '/tmp/simple',
@@ -525,8 +526,13 @@ class PlatformSetupTests(unittest.TestCase):
                     self.assertIn(key, upper)
                 self.assertNotIn("HOME", upper)
                 self.assertNotIn("SECRET_TOKEN", upper)
+                # The child's home is the container's folder, never the user's home.
+                self.assertEqual(
+                    out["USERPROFILE"],
+                    os.path.join(self.WINDOWS_SOURCE["LOCALAPPDATA"], "Packages", sandbox.APPCONTAINER_NAME, "AC"),
+                )
                 for key, value in env.items():
-                    if key.upper() != "HOME":
+                    if key.upper() not in ("HOME", "USERPROFILE"):
                         self.assertEqual(out[key], value)
                 block = sandbox._windows_env_block(out)
                 self.assertTrue(block.endswith("\x00\x00"))
@@ -558,6 +564,44 @@ class PlatformSetupTests(unittest.TestCase):
                 else:
                     self.assertEqual(out_argv, list(argv))
                     self.assertNotIn("__PYVENV_LAUNCHER__", out_env)
+
+    def test_seatbelt_allows_framework_python_app(self):
+        # python.org's bin/python3.x re-executes Python.app; posix_spawn was denied.
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp, "Resources", "Python.app", "Contents", "MacOS", "Python")
+            app.parent.mkdir(parents=True)
+            app.write_bytes(b"")
+            for exists in (True, False):
+                with self.subTest(exists=exists):
+                    if not exists:
+                        app.unlink()
+                    with patch.object(sandbox.sys, "base_prefix", tmp):
+                        profile = sandbox.build_seatbelt_profile(
+                            [sys.executable], network=False, extra_ro_paths=()
+                        )
+                    execs = next(l for l in profile.splitlines() if l.startswith("(allow process-exec"))
+                    rule = f"(literal {sandbox.quote_sbpl(os.path.realpath(app))})"
+                    self.assertEqual(rule in execs, exists)
+
+    def test_child_imports_package_without_repo_root_on_path(self):
+        # Windows' AppContainer cannot list the repo root, so the child must not
+        # depend on finding wikt2anki through it.
+        from wikt2anki.web import extract
+        code = extract.PACKAGE_IMPORT + (
+            "import os, wikt2anki.web.extract as e; "
+            "print(e.__file__); "
+            "print(any(os.path.normcase(os.path.abspath(p or '.')) == os.path.normcase(root) for p in sys.path))"
+        )
+        root = str(ROOT.resolve())
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", code, root],
+                cwd=tmp, capture_output=True, text=True, timeout=30,
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        file_line, on_path = proc.stdout.split()
+        self.assertEqual(Path(file_line).resolve(), (ROOT / "wikt2anki" / "web" / "extract.py").resolve())
+        self.assertEqual(on_path, "False")
 
     def test_seatbelt_profile_allows_dyld_shared_cache(self):
         # Python aborted with SIGABRT under Seatbelt on macOS 13+ runners.

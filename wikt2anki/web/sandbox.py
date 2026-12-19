@@ -307,6 +307,11 @@ def build_seatbelt_profile(
     if argv:
         first = str(argv[0])
         exec_candidates.extend([first, os.path.realpath(first)])
+    # python.org framework builds: bin/python3.x is a stub that re-executes
+    # Resources/Python.app/Contents/MacOS/Python.
+    framework_python = os.path.join(sys.base_prefix, "Resources", "Python.app", "Contents", "MacOS", "Python")
+    if os.path.isfile(framework_python):
+        exec_candidates.append(framework_python)
     exec_rules = " ".join(f"(literal {quote_sbpl(p)})" for p in _dedupe_realpaths(exec_candidates))
     lines.append(f"(allow process-exec {exec_rules})")
 
@@ -391,11 +396,24 @@ _WINDOWS_REQUIRED_ENV = (
 )
 
 
-def windows_child_env(env: dict[str, str], source: dict[str, str] | None = None) -> dict[str, str]:
-    """Return ``env`` without HOME, plus the variables AppContainer creation needs."""
+def windows_child_env(
+    env: dict[str, str],
+    source: dict[str, str] | None = None,
+    *,
+    container_home: str | None = None,
+) -> dict[str, str]:
+    """Return ``env`` without HOME, plus the variables AppContainer creation needs.
+
+    USERPROFILE is set to the container's own folder, so the child's home is not
+    the user's home, the same way HOME is /tmp in the macOS and Linux sandboxes.
+    """
     source = os.environ if source is None else source
     upper = {k.upper(): v for k, v in source.items()}
-    out = {k: v for k, v in env.items() if k.upper() != "HOME"}
+    if container_home is None and upper.get("LOCALAPPDATA"):
+        container_home = os.path.join(upper["LOCALAPPDATA"], "Packages", APPCONTAINER_NAME, "AC")
+    out = {k: v for k, v in env.items() if k.upper() not in ("HOME", "USERPROFILE")}
+    if container_home:
+        out["USERPROFILE"] = container_home
     present = {k.upper() for k in out}
     for key in _WINDOWS_REQUIRED_ENV:
         if key not in present and key in upper:
@@ -988,7 +1006,7 @@ def _detect_status() -> Status:
         return _probe_linux()
     if sys.platform == "darwin":
         return _probe_macos()
-    if os.name == "nt":
+    if sys.platform == "win32":
         return _probe_windows()
     return Status(False, None, "no supported OS sandbox", "")
 
