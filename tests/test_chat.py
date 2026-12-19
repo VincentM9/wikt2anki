@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -13,7 +14,24 @@ import anthropic
 import openai
 
 from wikt2anki.chat import app, commands, known, local, models, providers, tools, transcript
+from wikt2anki.dictionary import wiktionary
 from wikt2anki.paths import DEFAULT_DB
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 try:  # the HTTP library the API clients are built on
     http_lib = importlib.import_module("httpx2")
@@ -613,7 +631,7 @@ class DeckToolTests(unittest.TestCase):
         with patch.object(tools, "offline_db", None), \
                 patch.object(tools, "fetch_definitions",
                              side_effect=tools.requests.ConnectionError("no network")), \
-                patch("time.sleep"), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
             result = tools.lookup_words.call({"words": ["hola", "  "], "lang": "es"})
         self.assertIn("hola: error (no network)", result)
         self.assertIn("Deck now has 0 word(s)", result)
@@ -789,7 +807,7 @@ class AutoContinueAndBulkToolTests(unittest.TestCase):
         def fake_defs(word, lang, max_defs=3, session=None):
             return [("Noun", f"meaning of {word}", [])] if word != "word34" else []
         with patch.object(tools, "fetch_definitions", side_effect=fake_defs), \
-                patch("time.sleep"), patch("builtins.print") as printed:
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print") as printed:
             result = tools.lookup_words.call({"words": words, "lang": "es"})
             self.assertIn("Added 34 word(s).", result)
             self.assertIn("Not found (1): word34.", result)
@@ -806,7 +824,7 @@ class AutoContinueAndBulkToolTests(unittest.TestCase):
                 patch("wordfreq.iter_wordlist", return_value=iter(["de", "la", "casa", "perro"])), \
                 patch.object(tools, "fetch_definitions",
                              side_effect=lambda w, *a, **kw: [("Noun", f"{w} gloss", [])]), \
-                patch("time.sleep"), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
             result = tools.add_common_words.call({"lang": "es", "count": 2})
         self.assertIn("casa: added.", result)
         self.assertIn("perro: added.", result)
@@ -821,7 +839,7 @@ class AutoContinueAndBulkToolTests(unittest.TestCase):
                 offset = 0
                 with patch.object(tools, "fetch_definitions",
                                   side_effect=lambda w, *a, **kw: [("Noun", w, [])]), \
-                        patch("time.sleep"), patch("builtins.print"):
+                        patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
                     for _ in range(10):
                         res = tools.add_words_from_text.call({
                             "text": passage, "lang": "en", "max_words": max_words, "offset": offset})

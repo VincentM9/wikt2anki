@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import closing, redirect_stdout
 from pathlib import Path
@@ -13,6 +14,23 @@ from zipfile import ZipFile
 import genanki
 
 from wikt2anki.chat import commands, tools
+from wikt2anki.dictionary import wiktionary
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 
 class PreviewTests(unittest.TestCase):
@@ -31,7 +49,7 @@ class PreviewTests(unittest.TestCase):
         definitions = [("Noun", "bank", ["A bank example."]),
                        ("Noun", "bench", ["A bench example."])]
         with patch.object(tools, "fetch_definitions", return_value=definitions) as fetch, \
-                patch("time.sleep"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many):
             commands.run_command("/add es: banco")
             commands.run_command("/preview")
             self.assertIn("Front: banco (es)\nBack:\n  1. (Noun) bank", self.output.getvalue())

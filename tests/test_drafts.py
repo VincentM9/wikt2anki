@@ -2,6 +2,7 @@ import csv
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -12,7 +13,24 @@ import openai
 
 from wikt2anki.chat import app, commands, tools
 from wikt2anki.chat.drafts import Draft
+from wikt2anki.dictionary import wiktionary
 from wikt2anki.dictionary.wiktionary import strip_html
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 
 class DraftTests(unittest.TestCase):
@@ -45,7 +63,7 @@ class DraftTests(unittest.TestCase):
                 tools.cards.clear()
                 tools.unsaved = False
                 with patch.object(tools, "fetch_definitions", return_value=[("Noun", "letter", [])]), \
-                        patch("time.sleep"):
+                        patch.object(tools, "fetch_many", side_effect=_fast_fetch_many):
                     self.chat(["/add en: a b c", "/save test.tsv", "/remove a c", *steps])
                 restored, _, _, unsaved = Draft(self.folder).restore(tools.draft.id)
                 self.assertEqual(list(restored), [(w, "en") for w in expected])
@@ -104,7 +122,7 @@ class DraftTests(unittest.TestCase):
             return defs
 
         with patch.object(tools, "fetch_definitions", side_effect=lookup), \
-                patch("time.sleep"), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
             commands.run_command("/add es: banco, cama")
             commands.run_command("/keep banco 2")
             tools.cards.clear()

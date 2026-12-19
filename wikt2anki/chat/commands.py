@@ -8,6 +8,7 @@ from pathlib import Path
 
 import requests
 
+from .. import anki_connect
 from ..paths import DEFAULT_DB
 from ..wordlist import read_words, unique_words
 from . import tools, transcript
@@ -29,6 +30,7 @@ HELP = """Commands (these don't use the AI, so they're instant and free):
   /cloze WORD     choose a sentence and text to hide in an extra .apkg card
   /pronounce WORD add Spanish IPA and an available recording to the answer
   /save FILE      save as .apkg or .tsv; /save --reverse FILE.apkg adds reverse cards
+  /send [DECK]    send to running Anki via AnkiConnect (/send --reverse NAME for reverse cards)
   /languages      show downloaded dictionary languages and whether they're up to date
   /download LANG  download a language for offline lookups:  /download es  /download Galician
   /update [LANG]  update all downloaded languages, or only some:  /update es fr
@@ -226,6 +228,8 @@ def run_command(text, *, commands_only=False):
             print(tools.save_deck.call({"filename": filename, "reverse": reverse}))
         except Exception as e:
             print(f"Save failed: {e}. Your deck is still in memory.")
+    elif name == "/send":
+        send_to_anki(arg)
     elif name in ("/languages", "/download", "/update"):
         return run_data_command(name, arg.split())
     elif name in ("/add", "/remove", "/add-file", "/remove-file"):
@@ -253,6 +257,36 @@ def run_command(text, *, commands_only=False):
     else:
         print(f"Unknown command {name}. Type /help for the list.")
     return False
+
+
+def send_to_anki(arg):
+    raw = arg.strip()
+    if raw == "--reverse":
+        reverse, deck_name = True, "Wiktionary Vocabulary"
+    else:
+        flag, _, rest = raw.partition(" ")
+        reverse = flag == "--reverse"
+        deck_name = (rest.strip() if reverse else raw) or "Wiktionary Vocabulary"
+    if not tools.cards:
+        print("Not sent: the deck is empty.")
+        return
+    rows = [(word, entry.back_html(), entry.source, lang)
+            for (word, lang), entry in tools.cards.items()]
+    sounds = {key: entry.pronunciation for key, entry in tools.cards.items() if entry.pronunciation}
+    media_dir = os.path.join(tools.DATA_DIR, "pronunciation")
+    try:
+        result = anki_connect.send_cards(
+            rows, deck_name, reverse, tools.legacy_guid_lang,
+            pronunciations=sounds, media_dir=media_dir,
+        )
+    except anki_connect.AnkiConnectError as e:
+        print(f"Send failed: {e}. Your deck is still in memory.")
+        return
+    print(anki_connect.format_result(result, deck_name))
+    if not result.failed:
+        tools.unsaved = False
+        tools.last_export = tools.cards.copy()
+        tools.checkpoint()
 
 
 def configure_auto(arg):

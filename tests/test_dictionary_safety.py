@@ -206,3 +206,163 @@ class DictionarySafetyTests(unittest.TestCase):
                 self.assertRaises(ValueError):
             pronunciation.recording("a", self.root)
         self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_strip_html_drops_hablar_template_styles(self):
+        # Fixture copied from https://en.wiktionary.org/api/rest_v1/page/definition/hablar
+        raw = (
+            'to <a rel="mw:WikiLink" href="/wiki/talk" title="talk">talk</a>; '
+            'to <a rel="mw:WikiLink" href="/wiki/speak" title="speak">speak</a>; '
+            'to <a rel="mw:WikiLink" href="/wiki/communicate" title="communicate">communicate</a> '
+            'using <a rel="mw:WikiLink" href="/wiki/word" title="word">words</a> '
+            '<style data-mw-deduplicate="TemplateStyles:r90144471" '
+            'typeof="mw:Extension/templatestyles mw:Transclusion" about="#mwt14">'
+            '.mw-parser-output .object-usage-tag{font-style:italic}'
+            '.mw-parser-output .deprecated{color:var(--wikt-palette-grey-lime-8,olivedrab)}'
+            '</style>'
+            '<span about="#mwt14">[</span><i about="#mwt14">with</i><span about="#mwt14"> </span>'
+            '<b class="Latn" lang="es" about="#mwt14">'
+            '<a rel="mw:WikiLink" href="/wiki/con#Spanish" title="con">con</a></b>'
+            '<span about="#mwt14"> </span><small about="#mwt14">‘with’</small>'
+            '<span about="#mwt14">, </span><i about="#mwt14">along with</i>'
+            '<span about="#mwt14"> </span><b class="Latn" lang="es" about="#mwt14">'
+            '<a rel="mw:WikiLink" href="/wiki/de#Spanish" title="de">de</a></b>'
+            '<span about="#mwt14"> </span><i about="#mwt14">or</i><span about="#mwt14"> </span>'
+            '<b class="Latn" lang="es" about="#mwt14">'
+            '<a rel="mw:WikiLink" href="/wiki/sobre#Spanish" title="sobre">sobre</a></b>'
+            '<span about="#mwt14"> </span><small about="#mwt14">‘about’</small>'
+            '<span about="#mwt14">, </span><i about="#mwt14">along with</i>'
+            '<span about="#mwt14"> </span><b class="Latn" lang="es" about="#mwt14">'
+            '<a rel="mw:WikiLink" href="/wiki/en#Spanish" title="en">en</a></b>'
+            '<span about="#mwt14"> </span><small about="#mwt14">‘in (a language)’</small>'
+            '<span about="#mwt14">, </span><i about="#mwt14">along with</i>'
+            '<span about="#mwt14"> </span><span class="object-usage-tag" about="#mwt14">'
+            '<a rel="mw:WikiLink" href="/wiki/Appendix:Glossary#dative_case" '
+            'title="Appendix:Glossary">dative</a></span><span about="#mwt14"> </span>'
+            '<small about="#mwt14">‘person spoken to’</small><span about="#mwt14">, </span>'
+            '<i about="#mwt14">along with</i><span about="#mwt14"> </span>'
+            '<span class="object-usage-tag" about="#mwt14">'
+            '<a rel="mw:WikiLink" href="/wiki/Appendix:Glossary#accusative_case" '
+            'title="Appendix:Glossary">accusative</a></span><span about="#mwt14"> </span>'
+            '<small about="#mwt14">‘what is said’</small><span about="#mwt14">]</span>'
+        )
+        expected = (
+            "to talk; to speak; to communicate using words "
+            "[with con ‘with’, along with de or sobre ‘about’, along with en ‘in (a language)’, "
+            "along with dative ‘person spoken to’, along with accusative ‘what is said’]"
+        )
+        result = wiktionary.strip_html(raw)
+        self.assertEqual(result, expected)
+        self.assertNotIn(".mw-parser-output", result)
+        self.assertNotIn("  ", result)
+
+    def test_strip_html_style_and_script_variants(self):
+        cases = [
+            (
+                "uppercase style",
+                "to talk <STYLE>.a{color:red}</STYLE> loudly",
+                "to talk loudly",
+            ),
+            (
+                "mixed case style with closing whitespace",
+                "to talk <StYlE>.a{color:red}</sTyLe > loudly",
+                "to talk loudly",
+            ),
+            (
+                "style with attributes",
+                'word <style type="text/css" media="screen">.x{display:none}</style> meaning',
+                "word meaning",
+            ),
+            (
+                "multiline style block",
+                "alpha\n<style>\n  .a {\n    color: red;\n  }\n</style>\nbeta",
+                "alpha beta",
+            ),
+            (
+                "multiple style blocks",
+                "one <style>.a{}</style> two <STYLE>.b{}</STYLE> three",
+                "one two three",
+            ),
+            (
+                "style at start",
+                "<style>.a{font-weight:bold}</style> leading text",
+                "leading text",
+            ),
+            (
+                "style at end",
+                "trailing text <style>.a{font-weight:bold}</style>",
+                "trailing text",
+            ),
+            (
+                "style only",
+                "  <style>.a{}</style>  ",
+                "",
+            ),
+            (
+                "script block lowercase",
+                "hello <script>alert('x')</script> world",
+                "hello world",
+            ),
+            (
+                "script block uppercase multiline with attrs",
+                'hello <SCRIPT type="text/javascript">\n  const x = 1;\n  console.log(x);\n</SCRIPT> world',
+                "hello world",
+            ),
+            (
+                "combined style and script blocks",
+                "<style>.a{}</style>a <script>x()</script> <style>.b{}</style>b<script>y()</script>",
+                "a b",
+            ),
+            (
+                "single space before punctuation preserved",
+                "to talk <style>.a{}</style> , to speak <script>x()</script> ; really <style>.b{}</style> !",
+                "to talk , to speak ; really !",
+            ),
+            (
+                "colon question mark and period spacing preserved",
+                "note <style>.a{}</style> : why <script>x()</script> ? yes <style>.b{}</style> .",
+                "note : why ? yes .",
+            ),
+            (
+                "nbsp and double spaces collapsed",
+                "a&nbsp;<style>.x{}</style>&nbsp; b&nbsp;.",
+                "a b .",
+            ),
+            (
+                "escaped style text preserved",
+                "&lt;style&gt;keep&lt;/style&gt; &amp; caf&eacute;",
+                "<style>keep</style> & café",
+            ),
+            (
+                "non-matching similar tag names kept",
+                "<stylex>keep</stylex> <script-tag>also</script-tag>",
+                "keep also",
+            ),
+        ]
+        for label, raw, expected in cases:
+            with self.subTest(case=label):
+                result = wiktionary.strip_html(raw)
+                self.assertEqual(result, expected)
+                self.assertNotIn("  ", result)
+
+    def test_strip_html_preserves_french_punctuation_spacing(self):
+        cases = [
+            (
+                "Qu'est-ce que c'est ?",
+                "Qu'est-ce que c'est ?",
+            ),
+            (
+                "Attention : danger !",
+                "Attention : danger !",
+            ),
+            (
+                "<i>Qu'est-ce que c'est</i>&nbsp;?",
+                "Qu'est-ce que c'est ?",
+            ),
+            (
+                "<style>.x{}</style>Attention&nbsp;:\n  danger&nbsp;!",
+                "Attention : danger !",
+            ),
+        ]
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(wiktionary.strip_html(raw), expected)

@@ -1,7 +1,25 @@
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
 from wikt2anki.chat import tools
+from wikt2anki.dictionary import wiktionary
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 
 class ToolSafetyTests(unittest.TestCase):
@@ -43,7 +61,7 @@ class ToolSafetyTests(unittest.TestCase):
     def test_refresh_is_not_an_addition(self):
         tools.cards["old", "en"] = tools.CardEntry([], "")
         with patch.object(tools, "fetch_definitions", return_value=[("Noun", "meaning", [])]), \
-                patch("time.sleep"), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
             result = tools.collect_words(["old"] + [str(i) for i in range(30)], "en", include_known=True)
         self.assertIn("Added 30 word(s).", result)
         self.assertIn("Updated 1", result)
@@ -52,7 +70,7 @@ class ToolSafetyTests(unittest.TestCase):
         defs = [("Noun", "cat", [])]
         tools.cards["chat", "fr"] = tools.CardEntry(defs, "https://en.wiktionary.org/wiki/chat")
         with patch.object(tools, "fetch_definitions", return_value=defs), \
-                patch("time.sleep"), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
             tools.collect_words(["chat"], "fr", include_known=True)
         self.assertFalse(tools.unsaved)
         self.draft.save.assert_not_called()
@@ -95,10 +113,12 @@ class ToolSafetyTests(unittest.TestCase):
                 raise tools.requests.Timeout()
             return [("Noun", word, [])]
 
+        def fetch_many(*args, **kwargs):
+            return wiktionary.fetch_many(*args, _clock=fake_monotonic, _sleep=fake_sleep, **kwargs)
+
         tools.cards["keep", "en"] = tools.CardEntry([], tools.CUSTOM_CARD_SOURCE)
         with patch.object(tools, "fetch_definitions", side_effect=fetch), \
-                patch("time.monotonic", side_effect=fake_monotonic), \
-                patch("time.sleep", side_effect=fake_sleep), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=fetch_many), patch("builtins.print"):
             tools.collect_words(["keep", "bad", "ok", " ok ", "Last", "last"], "en", include_known=True)
         fetched = [word for word, _ in starts]
         self.assertEqual(sorted(fetched), ["Last", "bad", "last", "ok"])

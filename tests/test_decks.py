@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -14,7 +15,23 @@ import genanki
 
 from wikt2anki import cards
 from wikt2anki.chat import app, commands, known, providers, tools
-from wikt2anki.dictionary import offline
+from wikt2anki.dictionary import offline, wiktionary
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 
 def entry(lang, gloss):
@@ -276,7 +293,7 @@ class ChatUsabilityTests(OfflineDB, unittest.TestCase):
     def test_language_missing_offline_is_looked_up_online(self):
         with patch.object(tools, "cards", {}), patch.object(tools, "offline_db", self.db), \
                 patch.object(tools, "fetch_definitions", side_effect=self.online) as online, \
-                patch("time.sleep"), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
             result = tools.lookup_words.call({"words": ["hola"], "lang": "es"})
             self.assertIn("'es' isn't in the offline database (it has: en, fr)", result)
             self.assertIn("hola: added. (Interjection) hola in English (+1 more)", result)
@@ -323,7 +340,7 @@ class ChatUsabilityTests(OfflineDB, unittest.TestCase):
                 patch.object(app, "make_client", return_value=(anthropic, None, run_turn)), \
                 patch.object(app, "check_key", return_value=None), \
                 patch.object(tools, "fetch_definitions", side_effect=self.online), \
-                patch("time.sleep"), patch("builtins.print") as printed:
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print") as printed:
             app.main()
             self.assertEqual(list(tools.cards), [("hola", "es")])
         output = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)

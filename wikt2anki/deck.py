@@ -19,6 +19,7 @@ from urllib.parse import quote
 
 import requests
 
+from . import anki_connect
 from .cards import format_back, write_apkg, write_tsv
 from .dictionary import offline
 from .dictionary.wiktionary import (
@@ -40,8 +41,12 @@ def main():
     output = p.add_mutually_exclusive_group()
     output.add_argument("-o", "--out", default="wiktionary.apkg", help="output .apkg path")
     output.add_argument("--tsv", help="write a tab-separated text file for Anki's File > Import instead")
+    output.add_argument("--anki", action="store_true",
+                        help="send cards straight to a running Anki desktop via AnkiConnect")
     p.add_argument("-n", "--max-defs", type=int, default=3, help="max definitions per word")
     p.add_argument("--no-examples", action="store_true", help="omit usage examples")
+    p.add_argument("--no-follow-forms", action="store_true",
+                   help="don't follow inflected-form definitions to their dictionary form")
     p.add_argument("--reverse", action="store_true", help="also make definition -> word cards")
     p.add_argument("--legacy-guid-lang", default="en",
                    help="language that keeps pre-multilingual note IDs for this deck (default: en)")
@@ -64,17 +69,21 @@ def main():
     try:
         _export(p, args)
     except KeyboardInterrupt:
-        print("Stopped. No file was written.", file=sys.stderr)
+        message = "Stopped. Nothing was sent to Anki." if args.anki else "Stopped. No file was written."
+        print(message, file=sys.stderr)
         sys.exit(130)
+    except anki_connect.AnkiConnectError as exc:
+        sys.exit(str(exc))
     except (OSError, sqlite3.Error, ValueError, OverflowError) as exc:
         sys.exit(f"Deck export failed: {exc}")
 
 
 def _export(p, args):
-    output = Path(args.tsv if args.tsv is not None else args.out).resolve()
-    for source in (args.file, args.offline):
-        if source and output == Path(source).resolve():
-            p.error(f"Choose a different output path: {source} is an input file.")
+    if not args.anki:
+        output = Path(args.tsv if args.tsv is not None else args.out).resolve()
+        for source in (args.file, args.offline):
+            if source and output == Path(source).resolve():
+                p.error(f"Choose a different output path: {source} is an input file.")
     prepare_default_db(args.offline, args.file)
     if args.offline and not os.path.exists(args.offline):
         p.error(f"{args.offline} not found. Download a language first: "
@@ -84,12 +93,21 @@ def _export(p, args):
     if not words:
         p.error("give some words or --file")
 
+    if args.anki:
+        anki_connect.check_connection()
+
     cards, missing = [], []
     results = (None if args.offline else
                fetch_many(
                    words,
-                   lambda word, session: fetch_definitions(
-                       word, args.lang, args.wiki, args.max_defs, not args.no_examples, session),
+                   lambda word, session: (
+                       fetch_definitions(
+                           word, args.lang, args.wiki, args.max_defs, not args.no_examples, session,
+                           follow_forms=False)
+                       if args.no_follow_forms else
+                       fetch_definitions(
+                           word, args.lang, args.wiki, args.max_defs, not args.no_examples, session)
+                   ),
                    delay=args.delay,
                    workers=args.workers,
                ))
@@ -98,8 +116,13 @@ def _export(p, args):
             error = None
             if args.offline:
                 try:
-                    defs = offline.fetch_definitions(word, args.lang, args.max_defs,
-                                                     not args.no_examples, args.offline)
+                    if args.no_follow_forms:
+                        defs = offline.fetch_definitions(
+                            word, args.lang, args.max_defs, not args.no_examples, args.offline,
+                            follow_forms=False)
+                    else:
+                        defs = offline.fetch_definitions(
+                            word, args.lang, args.max_defs, not args.no_examples, args.offline)
                 except requests.RequestException as e:
                     defs, error = None, e
             else:
@@ -118,7 +141,12 @@ def _export(p, args):
 
     if not cards:
         sys.exit("No cards made.")
-    if args.tsv is not None:
+    failed = False
+    if args.anki:
+        result = anki_connect.send_cards(cards, args.deck, args.reverse, args.legacy_guid_lang)
+        print(anki_connect.format_result(result, args.deck))
+        failed = bool(result.failed)
+    elif args.tsv is not None:
         write_tsv(cards, args.tsv)
         print(f"Wrote {len(cards)} cards to {args.tsv}")
     else:
@@ -127,6 +155,8 @@ def _export(p, args):
         print(f"Wrote {count} cards to {args.out} (deck '{args.deck}')")
     if missing:
         print("Not found: " + ", ".join(missing), file=sys.stderr)
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

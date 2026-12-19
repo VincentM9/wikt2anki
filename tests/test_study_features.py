@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -13,7 +14,23 @@ import requests
 
 from wikt2anki.chat import commands, known, tools
 from wikt2anki.chat.drafts import Draft
-from wikt2anki.dictionary import pronunciation
+from wikt2anki.dictionary import pronunciation, wiktionary
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 
 class StudyFeaturesTests(unittest.TestCase):
@@ -47,7 +64,8 @@ class StudyFeaturesTests(unittest.TestCase):
         self.root.joinpath("test.srt").write_bytes(
             "1\r\n00:00:02,500 --> 00:00:04,000\r\n<i>Pan</i> y café, café.\r\n"
             "\r\nmalformed cue\r\n\r\n2\r\n00:00:06,000 --> 00:00:08,000\r\nPan.".encode("utf-8-sig"))
-        with patch("builtins.print") as printed, patch("time.sleep"), \
+        with patch("builtins.print") as printed, \
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), \
                 patch.object(tools, "fetch_definitions", return_value=[("Noun", "coffee", [])]) as lookup:
             commands.run_command("/known es: PAN, pan")
             self.assertEqual(known.vocabulary("es"), {"pan": "PAN"})

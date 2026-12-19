@@ -1,11 +1,28 @@
 """Word frequencies (wordfreq), and the chat tools that use them."""
 
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
 from wikt2anki.chat import known, tools
-from wikt2anki.dictionary import frequency
+from wikt2anki.dictionary import frequency, wiktionary
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 
 class FrequencyTests(unittest.TestCase):
@@ -17,7 +34,7 @@ class FrequencyTests(unittest.TestCase):
                     patch.object(tools, "draft", None), patch.object(tools, "unsaved", False), \
                     patch.object(tools, "last_lang", "en"), patch.object(tools, "offline_db", None), \
                     patch.object(tools, "fetch_definitions", return_value=[("Noun", "meaning", [])]), \
-                    patch("time.sleep"), patch("builtins.print"):
+                    patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
                 start = 0
                 for _ in range(5):
                     result = str(tools.add_common_words.call({"start": start, "count": size}))

@@ -325,10 +325,14 @@ def _guid(genanki, *parts):
     return genanki.guid_for(*parts)
 
 
-def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en", *, clozes=None,
-               pronunciations=None, media_dir=None):
-    import genanki
+WORD_FIELDS = ("Word", "Definition", "Source")
 
+
+def word_model_name(reverse=False):
+    return "Wiktionary Word" + (" (and reversed)" if reverse else "")
+
+
+def word_model_templates(reverse=False):
     templates = [{
         "name": "Word -> Definition",
         "qfmt": "<div class='word'>{{Word}}</div>",
@@ -344,12 +348,18 @@ def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en",
                      "<div class='definitions'>{{Definition}}</div>"
                      "{{#Source}}<div class='source'>{{Source}}</div>{{/Source}}"),
         })
+    return templates
+
+
+def write_apkg(cards, deck_name, out_path, reverse=False, legacy_guid_lang="en", *, clozes=None,
+               pronunciations=None, media_dir=None):
+    import genanki
 
     model = genanki.Model(
         stable_id("wikt2anki-model" + ("-rev" if reverse else "")),
-        "Wiktionary Word" + (" (and reversed)" if reverse else ""),
-        fields=[{"name": "Word"}, {"name": "Definition"}, {"name": "Source"}],
-        templates=templates,
+        word_model_name(reverse),
+        fields=[{"name": name} for name in WORD_FIELDS],
+        templates=word_model_templates(reverse),
         css=CARD_CSS,
     )
     deck = genanki.Deck(stable_id(deck_name), deck_name)

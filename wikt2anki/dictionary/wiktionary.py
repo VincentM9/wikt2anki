@@ -1,6 +1,7 @@
 """Look up definitions on Wiktionary's REST API (online)."""
 
 import html
+from html.parser import HTMLParser
 import math
 import queue
 import re
@@ -9,7 +10,7 @@ import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, InvalidStateError, wait as wait_futures
 from email.utils import parsedate_to_datetime
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urldefrag
 
 import requests
 
@@ -21,6 +22,7 @@ HEADERS = {
 DEFAULT_DELAY = 0.25
 DEFAULT_WORKERS = 3
 MAX_WORKERS = 3
+MAX_LEMMAS = 2
 
 _thread_state = threading.local()
 
@@ -28,10 +30,10 @@ _thread_state = threading.local()
 class _RateLimiter:
     """Thread-safe start-time limiter with a shared pause window for 429 responses."""
 
-    _real_sleep = staticmethod(time.sleep)
-
-    def __init__(self, delay=DEFAULT_DELAY):
+    def __init__(self, delay=DEFAULT_DELAY, *, clock=time.monotonic, sleep=None):
         self.delay = delay
+        self._clock = clock
+        self._sleep = sleep
         self._lock = threading.Lock()
         self._next_start = None
         self._pause_until = 0.0
@@ -47,26 +49,19 @@ class _RateLimiter:
         if wait <= 0:
             return
         with self._lock:
-            target = time.monotonic() + wait
+            target = self._clock() + wait
             if target > self._pause_until:
                 self._pause_until = target
             if self._next_start is None or target > self._next_start:
                 self._next_start = target
 
-    def _sleep(self, seconds):
-        if time.sleep is not _RateLimiter._real_sleep:
-            time.sleep(seconds)
-            return self._stop_event.is_set()
-        return self._stop_event.wait(seconds)
-
     def wait(self):
         reserved = None
-        slept = False
         while True:
             with self._lock:
                 if self._stopped:
                     return False
-                now = time.monotonic()
+                now = self._clock()
                 earliest = max(now, self._pause_until)
                 if reserved is None:
                     if self._next_start is not None:
@@ -76,19 +71,20 @@ class _RateLimiter:
                 elif self._pause_until > reserved:
                     reserved = max(self._pause_until, self._next_start or 0.0)
                     self._next_start = reserved + self.delay
-                    slept = False
-                elif slept:
-                    return True
                 wait_for = reserved - now
             if wait_for <= 0:
                 return True
-            if self._sleep(wait_for):
-                return False
-            slept = True
+            if self._sleep is None:
+                if self._stop_event.wait(wait_for):
+                    return False
+            else:
+                self._sleep(wait_for)
+                if self._stop_event.is_set():
+                    return False
 
 
 def fetch_many(words, fetch_fn, *, delay=DEFAULT_DELAY, workers=DEFAULT_WORKERS,
-               session_factory=requests.Session):
+               session_factory=requests.Session, _clock=time.monotonic, _sleep=None):
     """Fetch `words` concurrently with a global start-time limiter and yield in input order.
 
     Yields `(word, defs, error)` tuples where `error` is a `requests.RequestException` or None.
@@ -102,7 +98,7 @@ def fetch_many(words, fetch_fn, *, delay=DEFAULT_DELAY, workers=DEFAULT_WORKERS,
     if not math.isfinite(delay) or delay < 0:
         raise ValueError("delay must be finite and non-negative")
 
-    limiter = _RateLimiter(delay)
+    limiter = _RateLimiter(delay, clock=_clock, sleep=_sleep)
     sessions = {}
     in_use = set()
     sessions_lock = threading.Lock()
@@ -256,8 +252,16 @@ def fetch_many(words, fetch_fn, *, delay=DEFAULT_DELAY, workers=DEFAULT_WORKERS,
 
 
 def strip_html(text):
+    text = re.sub(
+        r"<(style|script)(?=[\s/>])[^>]*>.*?</\1\s*>",
+        "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     text = re.sub(r"<[^>]+>", "", text)
-    return html.unescape(text).strip()
+    text = html.unescape(text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
 
 
 def _retry_delay(value):
@@ -279,7 +283,64 @@ def _expect(value, kind):
     return value
 
 
-def fetch_definitions(word, lang="en", wiki="en", max_defs=3, examples=True, session=None):
+def _lemma_from_link(href, title):
+    if href:
+        path, _ = urldefrag(href)
+        if "/wiki/" in path:
+            raw = path.split("/wiki/", 1)[1]
+        elif path.startswith("./"):
+            raw = path[2:]
+        else:
+            raw = ""
+        lemma = unquote(raw).replace("_", " ").strip()
+        if lemma:
+            return lemma
+    return (title or "").strip()
+
+
+class _FormOfParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.is_form_of = False
+        self.lemmas = []
+        self._form_depth = 0
+        self._link_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = {k.lower(): v for k, v in attrs if v is not None}
+        if tag == "span":
+            classes = attr_map.get("class", "").split()
+            if self._form_depth:
+                self._form_depth += 1
+            elif "form-of-definition" in classes:
+                self._form_depth = 1
+                self.is_form_of = True
+            if self._link_depth:
+                self._link_depth += 1
+            elif self._form_depth and "form-of-definition-link" in classes:
+                self._link_depth = 1
+        elif tag == "a" and self._link_depth:
+            lemma = _lemma_from_link(attr_map.get("href", ""), attr_map.get("title", ""))
+            if lemma:
+                self.lemmas.append(lemma)
+
+    def handle_endtag(self, tag):
+        if tag == "span":
+            if self._link_depth:
+                self._link_depth -= 1
+            if self._form_depth:
+                self._form_depth -= 1
+
+
+def _parse_form_of(raw_html):
+    parser = _FormOfParser()
+    parser.feed(raw_html)
+    parser.close()
+    return parser.is_form_of, parser.lemmas
+
+
+def fetch_definitions(word, lang="en", wiki="en", max_defs=3, examples=True, session=None,
+                      follow_forms=True):
     """Return a list of (part_of_speech, definition, [examples]) for `word` in `lang`."""
     if max_defs <= 0:
         return []
@@ -313,6 +374,9 @@ def fetch_definitions(word, lang="en", wiki="en", max_defs=3, examples=True, ses
         raise requests.RequestException("Invalid Wiktionary JSON") from exc
 
     results = []
+    lemmas = []
+    seen_lemmas = {word.casefold()}
+    all_form_of = True
     for entry in _expect(data.get(lang, []), list):
         _expect(entry, dict)
         if entry.get("language") == "Translingual":
@@ -328,6 +392,31 @@ def fetch_definitions(word, lang="en", wiki="en", max_defs=3, examples=True, ses
             exs = [strip_html(_expect(e, str)) for e in _expect(d.get("examples", []), list)] \
                 if examples else []
             results.append((pos, definition, [e for e in exs if e][:2]))
+            is_form_of, form_lemmas = _parse_form_of(raw)
+            if is_form_of:
+                for lemma in form_lemmas:
+                    key = lemma.casefold()
+                    if key not in seen_lemmas:
+                        seen_lemmas.add(key)
+                        lemmas.append(lemma)
+            else:
+                all_form_of = False
             if len(results) >= max_defs:
-                return results
+                break
+        if len(results) >= max_defs:
+            break
+    if follow_forms and results and all_form_of and lemmas:
+        limiter = getattr(_thread_state, "limiter", None)
+        for lemma in lemmas[:MAX_LEMMAS]:
+            if limiter is not None and not limiter.wait():
+                break
+            try:
+                lemma_defs = fetch_definitions(
+                    lemma, lang, wiki, max_defs, examples, session=session, follow_forms=False
+                )
+            except requests.RequestException:
+                continue
+            for pos, definition, exs in lemma_defs:
+                label = f"{pos} — {lemma}" if pos else lemma
+                results.append((label, definition, exs))
     return results

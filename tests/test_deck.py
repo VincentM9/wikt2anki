@@ -2,6 +2,7 @@ import os
 from contextlib import closing
 import sqlite3
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -29,6 +30,22 @@ WIKTIONARY = {
     "en": [{"partOfSpeech": "Noun", "language": "English", "definitions": [
         {"definition": "an English sense"}]}],
 }
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 
 def reply(status=200, data=None, headers=None):
@@ -122,7 +139,7 @@ class CommandLineTests(unittest.TestCase):
 
         with patch("sys.argv", ["run.py deck", *argv]), \
                 patch.object(deck, "fetch_definitions", side_effect=fake_fetch) as fetch, \
-                patch("time.sleep"), patch("builtins.print") as printed:
+                patch.object(deck, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print") as printed:
             deck.main()
         return fetch, "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
 
@@ -206,10 +223,12 @@ class CommandLineTests(unittest.TestCase):
                 raise requests.Timeout()
             return [("Noun", "a meaning", [])]
 
+        def fetch_many(*args, **kwargs):
+            return wiktionary.fetch_many(*args, _clock=fake_monotonic, _sleep=fake_sleep, **kwargs)
+
         with patch("sys.argv", ["deck", "bad", "ok", "last", "--delay", "1", "--tsv", "out.tsv"]), \
                 patch.object(deck, "fetch_definitions", side_effect=lookup), \
-                patch("time.monotonic", side_effect=fake_monotonic), \
-                patch("time.sleep", side_effect=fake_sleep), patch("builtins.print"):
+                patch.object(deck, "fetch_many", side_effect=fetch_many), patch("builtins.print"):
             deck.main()
         self.assertEqual(sorted(word for word, _ in starts), ["bad", "last", "ok"])
         times = sorted(t for _, t in starts)
@@ -259,7 +278,7 @@ class CommandLineTests(unittest.TestCase):
                 with patch("sys.argv", list(args)), \
                         patch("sys.stdout", io.StringIO()), \
                         patch("sys.stderr", stderr), \
-                        patch("time.sleep"), \
+                        patch.object(deck, "fetch_many", side_effect=_fast_fetch_many), \
                         patch.object(deck, "fetch_definitions", side_effect=fake_fetch):
                     with self.assertRaises(SystemExit) as stop:
                         deck.main()

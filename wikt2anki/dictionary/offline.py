@@ -17,6 +17,7 @@ from contextlib import closing
 from ..paths import DEFAULT_DB
 
 MAX_EXAMPLES = 2
+MAX_LEMMAS = 2
 
 # wiktextract's part-of-speech codes, spelled the way Wiktionary's own headings are.
 POS_NAMES = {
@@ -32,7 +33,7 @@ def pos_name(pos):
 
 
 def compact_senses(senses):
-    """Reduce wiktextract senses to [[gloss, [examples]], ...]: all the cards need."""
+    """Reduce wiktextract senses to [[gloss, [examples]], ...] (plus [lemmas] for form_of senses)."""
     out = []
     for s in senses:
         glosses = s.get("glosses")
@@ -51,7 +52,15 @@ def compact_senses(senses):
             texts.append(f"{text} — {translation}" if translation else text)
             if len(texts) == MAX_EXAMPLES:
                 break
-        out.append([gloss, texts])
+        form_of = []
+        for item in s.get("form_of") or ():
+            if isinstance(item, dict):
+                lemma = item.get("word")
+                if isinstance(lemma, str):
+                    lemma = lemma.strip()
+                    if lemma and lemma not in form_of:
+                        form_of.append(lemma)
+        out.append([gloss, texts, form_of] if form_of else [gloss, texts])
     return out
 
 
@@ -212,7 +221,8 @@ def languages(db_path=DEFAULT_DB):
     return cached[3].copy()
 
 
-def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAULT_DB):
+def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAULT_DB,
+                      follow_forms=True):
     """Offline twin of wiktionary.fetch_definitions: [(part_of_speech, definition, [examples])]."""
     if max_defs <= 0:
         return []
@@ -223,12 +233,34 @@ def fetch_definitions(word, lang="en", max_defs=3, examples=True, db_path=DEFAUL
         rows = db.execute("SELECT pos, senses FROM entries WHERE lang_code = ? AND word_lower = ? "
                           "ORDER BY rowid", (lang, word.lower())).fetchall()
     results, seen = [], set()
+    lemmas = []
+    seen_lemmas = {word.casefold()}
+    all_form_of = True
     for pos, senses in rows:
-        for gloss, exs in json.loads(senses):
+        for sense in json.loads(senses):
+            gloss, exs = sense[0], sense[1]
+            form_of = sense[2] if len(sense) > 2 else ()
             if (pos, gloss) in seen:
                 continue  # e.g. transitive and intransitive senses that share one gloss
             seen.add((pos, gloss))
             results.append((pos, gloss, exs if examples else []))
+            if form_of:
+                for lemma in form_of:
+                    key = lemma.casefold()
+                    if key not in seen_lemmas:
+                        seen_lemmas.add(key)
+                        lemmas.append(lemma)
+            else:
+                all_form_of = False
             if len(results) >= max_defs:
-                return results
+                break
+        if len(results) >= max_defs:
+            break
+    if follow_forms and results and all_form_of and lemmas:
+        for lemma in lemmas[:MAX_LEMMAS]:
+            for pos, gloss, exs in fetch_definitions(
+                lemma, lang, max_defs, examples, db_path, follow_forms=False
+            ):
+                label = f"{pos} — {lemma}" if pos else lemma
+                results.append((label, gloss, exs))
     return results

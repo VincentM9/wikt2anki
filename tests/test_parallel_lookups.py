@@ -54,6 +54,24 @@ class _FakeClock:
             self.cond.notify_all()
 
 
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    kwargs.setdefault("_clock", clock)
+    kwargs.setdefault("_sleep", sleep)
+    return wiktionary.fetch_many(*args, **kwargs)
+
+
 class _FakeSession:
     def __init__(self, creator_id=None, handler=None):
         self.creator_id = creator_id
@@ -148,10 +166,10 @@ class ParallelLookupTests(unittest.TestCase):
                 with active_lock:
                     active -= 1
 
-        with patch("time.monotonic", side_effect=clock.monotonic), \
-                patch("time.sleep", side_effect=clock.sleep):
-            with closing(wiktionary.fetch_many(words, fetch, delay=0.25, workers=3)) as results:
-                output = list(results)
+        with closing(wiktionary.fetch_many(
+            words, fetch, delay=0.25, workers=3, _clock=clock.monotonic, _sleep=clock.sleep
+        )) as results:
+            output = list(results)
 
         self.assertEqual([w for w, _, _ in output], words)
         self.assertLessEqual(max_active, 3)
@@ -235,14 +253,13 @@ class ParallelLookupTests(unittest.TestCase):
                     return reply(429, headers={"Retry-After": "10"})
             return reply(200)
 
-        with patch("time.monotonic", side_effect=fake_monotonic), \
-                patch("time.sleep", side_effect=fake_sleep), \
-                patch("sys.stderr"):
+        with patch("sys.stderr"):
             with closing(wiktionary.fetch_many(
                 ["alpha", "beta"],
                 lambda word, session: wiktionary.fetch_definitions(word, "en", session=session),
                 delay=0.25, workers=2,
                 session_factory=lambda: _FakeSession(handler=handler),
+                _clock=fake_monotonic, _sleep=fake_sleep,
             )) as results:
                 output = list(results)
 
@@ -293,7 +310,8 @@ class ParallelLookupTests(unittest.TestCase):
                     patch.object(tools, "last_lang", "en"), \
                     patch.object(tools, "fetch_definitions", side_effect=fetch), \
                     patch.object(tools, "checkpoint", side_effect=interrupt_on_first), \
-                    patch("time.sleep"), patch("builtins.print") as printed:
+                    patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), \
+                    patch("builtins.print") as printed:
                 commands.run_command("/add en: " + ", ".join(words))
                 release_late.set()
                 if late_event.is_set():
@@ -328,7 +346,8 @@ class ParallelLookupTests(unittest.TestCase):
                 patch.object(tools, "offline_db", None), \
                 patch.object(tools, "last_lang", "en"), \
                 patch.object(tools, "fetch_definitions", side_effect=fake_fetch), \
-                patch("time.sleep"), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), \
+                patch("builtins.print"):
             result = tools.collect_words(
                 ["keep_custom", "fresh1", "keep_sel", "fresh2"], "en", include_known=True
             )
@@ -350,14 +369,14 @@ class ParallelLookupTests(unittest.TestCase):
         for workers in (1, 2, 3):
             for mode in ("close", "keyboard_interrupt"):
                 with self.subTest(workers=workers, mode=mode):
-                    started = threading.Event()
+                    words = (["fast", "blocked"] + [f"extra{i}" for i in range(workers - 2)] + ["later"]
+                             if workers >= 2 else ["blocked", "later"])
+                    started = {w: threading.Event() for w in words if w not in ("fast", "later")}
                     never_set = threading.Event()
                     self.addCleanup(never_set.set)
                     blocked_threads = []
                     sessions = {}
                     sessions_lock = threading.Lock()
-                    words = (["fast", "blocked"] + [f"extra{i}" for i in range(workers - 2)] + ["later"]
-                             if workers >= 2 else ["blocked", "later"])
 
                     def make_session():
                         return _FakeSession()
@@ -365,12 +384,15 @@ class ParallelLookupTests(unittest.TestCase):
                     def fetch(word, session):
                         with sessions_lock:
                             sessions[word] = session
-                        if word == "blocked":
-                            blocked_threads.append(threading.current_thread())
-                            started.set()
+                            if word != "fast":
+                                blocked_threads.append(threading.current_thread())
+                        if word != "fast":
+                            if word in started:
+                                started[word].set()
                             never_set.wait()
-                        if word == "fast":
-                            started.wait(timeout=2)
+                        else:
+                            for event in started.values():
+                                event.wait(timeout=2)
                         return [("Noun", word, [])]
 
                     results = wiktionary.fetch_many(
@@ -379,7 +401,8 @@ class ParallelLookupTests(unittest.TestCase):
                     if "fast" in words:
                         first = next(results)
                         self.assertEqual(first[0], "fast")
-                    self.assertTrue(started.wait(timeout=2) if "fast" in words else True)
+                        for event in started.values():
+                            self.assertTrue(event.wait(timeout=2))
 
                     start = time.monotonic()
                     if "fast" in words:
@@ -391,7 +414,8 @@ class ParallelLookupTests(unittest.TestCase):
                     else:
                         # Interrupt a blocked first next() call via KeyboardInterrupt in wait_futures.
                         def interrupt_wait(*args, **kwargs):
-                            self.assertTrue(started.wait(timeout=2))
+                            for event in started.values():
+                                self.assertTrue(event.wait(timeout=2))
                             raise KeyboardInterrupt
 
                         with patch.object(wiktionary, "wait_futures", side_effect=interrupt_wait):
@@ -400,16 +424,21 @@ class ParallelLookupTests(unittest.TestCase):
                     elapsed = time.monotonic() - start
 
                     self.assertLess(elapsed, 1.0)
-                    self.assertEqual(len(blocked_threads), 1)
-                    self.assertTrue(blocked_threads[0].daemon)
-                    self.assertTrue(blocked_threads[0].is_alive())
                     with sessions_lock:
-                        self.assertFalse(sessions["blocked"].closed)
+                        blocked_snapshot = list(blocked_threads)
+                        blocked_words = [w for w in sessions if w != "fast"]
+                    self.assertEqual(len(blocked_snapshot), len(started))
+                    self.assertTrue(all(t.daemon for t in blocked_snapshot))
+                    self.assertTrue(all(t.is_alive() for t in blocked_snapshot))
+                    with sessions_lock:
+                        for w in blocked_words:
+                            self.assertFalse(sessions[w].closed)
                         self.assertNotIn("later", sessions)
-                        if "fast" in sessions and sessions["fast"] is not sessions["blocked"]:
+                        if "fast" in sessions:
                             self.assertTrue(sessions["fast"].closed)
                     never_set.set()
-                    blocked_threads[0].join(timeout=2)
+                    for t in blocked_snapshot:
+                        t.join(timeout=2)
 
     def test_rate_limiter_stop_wakes_sleeping_wait_promptly(self):
         limiter = wiktionary._RateLimiter(delay=30.0)
@@ -432,6 +461,114 @@ class ParallelLookupTests(unittest.TestCase):
         self.assertFalse(thread.is_alive())
         self.assertLess(elapsed, 0.5)
         self.assertEqual(results, [False])
+
+    def test_rate_limiter_does_not_detect_patched_time_sleep(self):
+        self.assertFalse(hasattr(wiktionary._RateLimiter, "_real_sleep"))
+        limiter = wiktionary._RateLimiter(delay=30.0)
+        self.assertTrue(limiter.wait())
+        results = []
+        waiting = threading.Event()
+
+        def worker():
+            waiting.set()
+            results.append(limiter.wait())
+
+        with patch("time.sleep", side_effect=AssertionError("time.sleep must not be called")):
+            thread = threading.Thread(target=worker, daemon=True)
+            thread.start()
+            self.assertTrue(waiting.wait(timeout=1))
+            # Give worker a moment to enter stop-event wait (use an Event timeout, not time.sleep).
+            threading.Event().wait(0.05)
+            start = time.monotonic()
+            limiter.stop()
+            thread.join(timeout=1.0)
+            elapsed = time.monotonic() - start
+        self.assertFalse(thread.is_alive())
+        self.assertLess(elapsed, 0.5)
+        self.assertEqual(results, [False])
+
+    def test_rate_limiter_wait_loops_until_reserved_time_on_early_wakeups(self):
+        now = 0.0
+        sleep_calls = []
+
+        def fake_clock():
+            return now
+
+        def fake_sleep(seconds):
+            nonlocal now
+            sleep_calls.append(seconds)
+            # Simulate waking up early, advancing at most 0.1s per sleep.
+            now += min(seconds, 0.1)
+
+        limiter = wiktionary._RateLimiter(delay=0.25, clock=fake_clock, sleep=fake_sleep)
+        self.assertTrue(limiter.wait())
+        self.assertEqual(sleep_calls, [])
+        self.assertTrue(limiter.wait())
+        self.assertGreaterEqual(now, 0.25)
+        self.assertEqual(len(sleep_calls), 3)
+        self.assertAlmostEqual(sleep_calls[0], 0.25)
+        self.assertAlmostEqual(sleep_calls[1], 0.15)
+        self.assertAlmostEqual(sleep_calls[2], 0.05)
+
+    def test_rate_limiter_stop_during_injected_sleep_returns_false(self):
+        now = 0.0
+        sleep_calls = []
+
+        def fake_clock():
+            return now
+
+        def fake_sleep(seconds):
+            sleep_calls.append(seconds)
+            limiter.stop()
+
+        limiter = wiktionary._RateLimiter(delay=5.0, clock=fake_clock, sleep=fake_sleep)
+        self.assertTrue(limiter.wait())
+        self.assertFalse(limiter.wait())
+        self.assertEqual(sleep_calls, [5.0])
+        # Once stopped, wait returns False immediately without sleeping.
+        self.assertFalse(limiter.wait())
+        self.assertEqual(sleep_calls, [5.0])
+
+    def test_rate_limiter_property_spacing_and_pause_across_partial_sleeps(self):
+        rng = random.Random(2026)
+        for delay in (0.0, 0.1, 0.25, 1.0):
+            for sleep_fraction in (0.25, 0.5, 1.0):
+                with self.subTest(delay=delay, sleep_fraction=sleep_fraction):
+                    now = 10.0
+                    paused_until = 0.0
+                    injected_mid_pause = False
+
+                    def fake_clock():
+                        return now
+
+                    def fake_sleep(seconds):
+                        nonlocal now, paused_until, injected_mid_pause
+                        if not injected_mid_pause and rng.random() < 0.3:
+                            injected_mid_pause = True
+                            extra = rng.uniform(0.5, 3.0)
+                            paused_until = max(paused_until, now + extra)
+                            limiter.pause(extra)
+                        now += seconds if seconds < 1e-6 else seconds * sleep_fraction
+
+                    limiter = wiktionary._RateLimiter(delay=delay, clock=fake_clock, sleep=fake_sleep)
+                    limiter.pause(0)
+                    limiter.pause(-5)
+                    starts = []
+                    for _ in range(12):
+                        injected_mid_pause = False
+                        if rng.random() < 0.25:
+                            extra = rng.uniform(0.5, 4.0)
+                            paused_until = max(paused_until, now + extra)
+                            limiter.pause(extra)
+                        self.assertTrue(limiter.wait())
+                        starts.append(now)
+                        self.assertGreaterEqual(now, paused_until - 1e-9)
+                    for earlier, later in zip(starts, starts[1:]):
+                        self.assertGreaterEqual(later - earlier, delay - 1e-9)
+                    if delay == 0.0 and paused_until == 0.0:
+                        self.assertTrue(all(t == 10.0 for t in starts))
+                    limiter.stop()
+                    self.assertFalse(limiter.wait())
 
     def test_deck_rejects_workers_outside_one_to_three(self):
         import io
