@@ -20,7 +20,10 @@ class ProviderSafetyTests(unittest.TestCase):
         self.client = MagicMock()
         self.send = self.client.chat.completions.create
         self.messages = [{"role": "user", "content": "collect words"}]
-        self.enterContext(patch("builtins.print"))
+        # TestCase.enterContext needs Python 3.11; the project supports 3.10.
+        printing = patch("builtins.print")
+        printing.start()
+        self.addCleanup(printing.stop)
 
     def test_transient_key_errors_are_not_bad_keys(self):
         client = Mock(base_url="https://example.invalid", api_key="sk-secret")

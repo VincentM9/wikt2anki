@@ -575,15 +575,18 @@ class ParallelLookupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             previous = os.getcwd()
             os.chdir(folder)
-            self.addCleanup(os.chdir, previous)
-            for bad in ("0", "4", "-1"):
-                stderr = io.StringIO()
-                with self.subTest(workers=bad), patch("sys.stderr", stderr), \
-                        patch("sys.argv", ["deck", "hello", "--workers", bad]):
-                    with self.assertRaises(SystemExit) as stop:
-                        deck.main()
-                    self.assertEqual(stop.exception.code, 2)
-                    self.assertIn("--workers must be between 1 and 3", stderr.getvalue())
+            # Leave the folder before it's deleted; Windows can't remove the current directory.
+            try:
+                for bad in ("0", "4", "-1"):
+                    stderr = io.StringIO()
+                    with self.subTest(workers=bad), patch("sys.stderr", stderr), \
+                            patch("sys.argv", ["deck", "hello", "--workers", bad]):
+                        with self.assertRaises(SystemExit) as stop:
+                            deck.main()
+                        self.assertEqual(stop.exception.code, 2)
+                        self.assertIn("--workers must be between 1 and 3", stderr.getvalue())
+            finally:
+                os.chdir(previous)
 
 
 if __name__ == "__main__":

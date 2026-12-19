@@ -5,7 +5,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
-from contextlib import redirect_stderr
+from contextlib import closing, redirect_stderr
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -47,7 +47,8 @@ class DictionarySafetyTests(unittest.TestCase):
         return str(dump)
 
     def _raw_lang_codes(self):
-        with sqlite3.connect(self.db) as db:
+        # Close explicitly: Windows can't delete a database file that's still open.
+        with closing(sqlite3.connect(self.db)) as db:
             return sorted((row[0] for row in db.execute("SELECT DISTINCT lang_code FROM entries")),
                           key=str)
 
