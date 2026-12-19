@@ -40,13 +40,13 @@ class Transcript:
     def record(self, event, fields):
         if self.failed:
             return
-        row = {"time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-               "event": event, **{k: self.redact(v) for k, v in fields.items()}}
-        line = json.dumps(row, ensure_ascii=False)
         try:
+            row = {"time": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                   "event": event, **{k: self.redact(v) for k, v in fields.items()}}
+            line = json.dumps(row, ensure_ascii=False)
             self.file.write(line + "\n")
             self.file.flush()
-        except (OSError, UnicodeError) as e:
+        except (OSError, ValueError, TypeError, RecursionError, OverflowError) as e:
             self.failed = True
             print(f"Chat logging stopped: {e}", file=self.stderr)
 

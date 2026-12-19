@@ -7,9 +7,49 @@ from pathlib import Path
 
 from ..paths import DATA_DIR
 
+def _script(char):
+    # Approximate boundaries in unspaced Japanese without a morphological dictionary.
+    if "ぁ" <= char <= "ゖ":
+        return "hiragana"
+    if "ァ" <= char <= "ヺ" or char == "ー":
+        return "katakana"
+    if "㐀" <= char <= "鿿" or char == "々":
+        return "han"
+    return "other"
+
+
+def tokens(text):
+    word = []
+    script = None
+    for i, char in enumerate(text):
+        if char.isalpha():
+            current = _script(char)
+            if word and current != script:
+                yield "".join(word)
+                word.clear()
+            script = current
+            word.append(char)
+        elif word and unicodedata.category(char).startswith("M"):
+            word.append(char)
+        elif word and char in "'’-" and i + 1 < len(text) and text[i + 1].isalpha():
+            word.append(char)
+        elif word:
+            yield "".join(word)
+            word.clear()
+    if word:
+        yield "".join(word)
+
 
 def normalized(word):
     return unicodedata.normalize("NFC", word.strip().casefold())
+
+
+def extract_words(text):
+    """Deduplicate by normalized form, retaining the first original spelling."""
+    unique = {}
+    for word in tokens(text):
+        unique.setdefault(normalized(word), word)
+    return list(unique.values())
 
 
 def vocabulary(lang, words=(), *, remove=False):

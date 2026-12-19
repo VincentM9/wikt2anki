@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.10", "3.13"]
+        python: ["3.11", "3.13"]
     defaults:
       run:
         shell: bash  # Git Bash on Windows, so every step is the same on all systems
@@ -47,6 +47,13 @@ jobs:
       - name: Unit tests
         run: python run.py -m unittest discover tests -v
 
+      - name: GUI app tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          .venv/bin/python -m pip install --disable-pip-version-check -r requirements-gui.txt
+          python run.py gui --help
+          python run.py -m unittest tests.test_gui_app -v
+
       - name: Commands start
         run: |
           python run.py chat --help
@@ -68,7 +75,6 @@ jobs:
 
       - name: Changing requirements.txt triggers a reinstall
         run: |
-          sleep 1
-          touch requirements.txt
+          echo "# CI cache check" >> requirements.txt
           python run.py 2>&1 | tee reinstall.log
           grep -q "Installing requirements" reinstall.log

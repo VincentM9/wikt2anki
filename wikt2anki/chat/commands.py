@@ -8,37 +8,46 @@ from pathlib import Path
 
 import requests
 
+from .. import anki_connect
 from ..paths import DEFAULT_DB
+from ..wordlist import read_words, unique_words
 from . import tools, transcript
 from .known import vocabulary
 
 HELP = """Commands (these don't use the AI, so they're instant and free):
   /add WORDS      look up words and add them:  /add es: hola, gracias, buenos días
-  /add FILE       add every word in a text file (one per line, # starts a comment)
+  /card FRONT | BACK  add a custom card:  /card es: buenos días | good morning
+  /add-file FILE  add words from a text file (one per line, # starts a comment)
+  /remove-file FILE  remove words from a text file; e.g. /remove-file es: words.txt
   /remove WORDS   remove words:  /remove hola, gracias   (or /remove es: hola)
   /mine es: FILE  choose vocabulary from a Spanish .srt subtitle file
   /known [WORDS]  list or mark known words: /known es: casa, perro
   /unlearn WORDS  remove from the known list: /unlearn es: casa
   /list           show the words in the deck
+  /undo, /redo    undo or redo the last deck edit (up to 20 steps this session)
   /preview [WORD] show the card (add --reverse to preview definition → word)
   /keep WORD N    choose meanings: /keep es: banco 2,3   or   /keep es: banco all
   /cloze WORD     choose a sentence and text to hide in an extra .apkg card
   /pronounce WORD add Spanish IPA and an available recording to the answer
   /save FILE      save as .apkg or .tsv; /save --reverse FILE.apkg adds reverse cards
+  /send [DECK]    send to running Anki via AnkiConnect (/send --reverse NAME for reverse cards)
   /languages      show downloaded dictionary languages and whether they're up to date
   /download LANG  download a language for offline lookups:  /download es  /download Galician
   /update [LANG]  update all downloaded languages, or only some:  /update es fr
   /update app     update wikt2anki itself from GitHub
   /history        list previous chats and their opening messages
-  /continue [LOG] continue the latest chat or a filename from /history
   /log            show the path to this chat transcript
-  /autocompact    show the trigger or set it with a percentage, off, or default
-  /clear          erase this chat's context and saved history and keep the deck
+  /clear          erase this chat's context and saved history and keep the deck{ai_commands}
   /help           show this help
   quit            exit
 Separate words with commas (or spaces, if there are no phrases). Start with a language
 code and a colon, such as es: or fr:, to choose the language. Otherwise /add uses the
 language of the last lookup (currently {lang})."""
+
+AI_COMMANDS = """
+  /continue [LOG] continue the latest chat or a filename from /history
+  /autocompact    show the trigger or set it with a percentage, off, or default
+  /auto [on|off]  keep going on multi-step tasks without asking to continue (default: off)"""
 
 
 def split_language(arg):
@@ -46,15 +55,14 @@ def split_language(arg):
     return match.groups() if match else (None, arg.strip())
 
 
-def split_command_words(arg, *, allow_file=True):
+def split_command_words(arg, *, allow_file=False):
     """Read words from a list or a file, with an optional language prefix."""
     lang, arg = split_language(arg)
-    if allow_file and os.path.isfile(arg.strip()):
-        with open(arg.strip(), encoding="utf-8") as f:
-            words = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+    if allow_file:
+        words = read_words(arg.strip())
     else:
-        words = [w.strip() for w in (arg.split(",") if "," in arg else arg.split())]
-    return lang, list(dict.fromkeys(w for w in words if w))
+        words = arg.split(",") if "," in arg else arg.split()
+    return lang, unique_words(words)
 
 
 def run_data_command(name, args):
@@ -163,15 +171,26 @@ def preview_card(arg):
     print(f"Source: {entry.source}")
 
 
-def run_command(text):
+def run_command(text, *, commands_only=False):
     """Handle a /command typed by the user. Returns True if it changed the deck."""
     name, _, arg = text.partition(" ")
     if name == "/help":
-        print(HELP.format(lang=tools.last_lang))
+        print(HELP.format(lang=tools.last_lang, ai_commands="" if commands_only else AI_COMMANDS))
     elif name == "/log":
         print(transcript.location())
     elif name == "/list":
-        print(tools.list_words.call({}))
+        print(tools.list_words.call({"limit": 0}))
+    elif name == "/card":
+        lang, pair = split_language(arg)
+        front, _, back = pair.partition("|")
+        if not front.strip() or not back.strip():
+            print("Usage: /card [lang:] front | back")
+            return False
+        before = len(tools.cards)
+        print(tools.add_custom_cards([{"front": front, "back": back}], lang or tools.last_lang))
+        return len(tools.cards) != before
+    elif name == "/auto":
+        configure_auto(arg)
     elif name == "/preview":
         preview_card(arg)
     elif name == "/keep":
@@ -209,29 +228,80 @@ def run_command(text):
             print(tools.save_deck.call({"filename": filename, "reverse": reverse}))
         except Exception as e:
             print(f"Save failed: {e}. Your deck is still in memory.")
+    elif name == "/send":
+        send_to_anki(arg)
     elif name in ("/languages", "/download", "/update"):
         return run_data_command(name, arg.split())
-    elif name in ("/add", "/remove"):
-        lang, words = split_command_words(arg)
+    elif name in ("/add", "/remove", "/add-file", "/remove-file"):
+        try:
+            lang, words = split_command_words(arg, allow_file=name.endswith("-file"))
+        except (OSError, ValueError) as e:
+            print(f"Couldn't read the word list: {e}")
+            return False
         if not words:
             print(f"Usage: {name} word, word, ...  (see /help)")
             return False
         before = dict(tools.cards)
-        if name == "/remove":
+        if name in ("/remove", "/remove-file"):
             print(tools.remove_words.call({"words": words, "lang": lang or ""}))
             return tools.cards != before
         try:
-            result = tools.lookup_words.call({"words": words, "lang": lang or tools.last_lang,
-                                              "include_known": True})
+            tools.lookup_words.call({"words": words, "lang": lang or tools.last_lang,
+                                     "include_known": True})
         except KeyboardInterrupt:
             print(f"\n(stopped, {len(tools.cards) - len(before)} word(s) added so far)")
             return tools.cards != before
-        found = sum(1 for line in result.splitlines() if ": added." in line)
+        found = len(tools.cards) - len(before)
         print(f"Added {found} of {len(words)} word(s). Deck now has {len(tools.cards)} word(s).")
         return tools.cards != before
     else:
         print(f"Unknown command {name}. Type /help for the list.")
     return False
+
+
+def send_to_anki(arg):
+    raw = arg.strip()
+    if raw == "--reverse":
+        reverse, deck_name = True, "Wiktionary Vocabulary"
+    else:
+        flag, _, rest = raw.partition(" ")
+        reverse = flag == "--reverse"
+        deck_name = (rest.strip() if reverse else raw) or "Wiktionary Vocabulary"
+    if not tools.cards:
+        print("Not sent: the deck is empty.")
+        return
+    rows = [(word, entry.back_html(), entry.source, lang)
+            for (word, lang), entry in tools.cards.items()]
+    sounds = {key: entry.pronunciation for key, entry in tools.cards.items() if entry.pronunciation}
+    media_dir = os.path.join(tools.DATA_DIR, "pronunciation")
+    try:
+        result = anki_connect.send_cards(
+            rows, deck_name, reverse, tools.legacy_guid_lang,
+            pronunciations=sounds, media_dir=media_dir,
+        )
+    except anki_connect.AnkiConnectError as e:
+        print(f"Send failed: {e}. Your deck is still in memory.")
+        return
+    print(anki_connect.format_result(result, deck_name))
+    if not result.failed:
+        tools.unsaved = False
+        tools.last_export = tools.cards.copy()
+        tools.checkpoint()
+
+
+def configure_auto(arg):
+    from . import providers
+    value = arg.strip().lower()
+    if value in ("on", "true", "yes"):
+        providers.auto_continue = True
+    elif value in ("off", "false", "no"):
+        providers.auto_continue = False
+    elif value:
+        print("Usage: /auto [on|off]")
+        return
+    state = "on" if providers.auto_continue else "off"
+    print(f"Auto-continue is {state}."
+          + ("" if providers.auto_continue else " Use /auto on to resume automatic continuation."))
 
 
 def add_pronunciation(arg):

@@ -2,6 +2,7 @@ import os
 from contextlib import closing
 import sqlite3
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -29,6 +30,22 @@ WIKTIONARY = {
     "en": [{"partOfSpeech": "Noun", "language": "English", "definitions": [
         {"definition": "an English sense"}]}],
 }
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 
 def reply(status=200, data=None, headers=None):
@@ -122,7 +139,7 @@ class CommandLineTests(unittest.TestCase):
 
         with patch("sys.argv", ["run.py deck", *argv]), \
                 patch.object(deck, "fetch_definitions", side_effect=fake_fetch) as fetch, \
-                patch("time.sleep"), patch("builtins.print") as printed:
+                patch.object(deck, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print") as printed:
             deck.main()
         return fetch, "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
 
@@ -130,13 +147,14 @@ class CommandLineTests(unittest.TestCase):
         Path("words.txt").write_text("# comment\nperro\n\nhola\nnope\n", encoding="utf-8")
         fetch, output = self.run_main("hola", "-f", "words.txt", "--lang", "es", "-o", "out.apkg",
                                       "--deck", "Spanish")
-        self.assertEqual([c.args[0] for c in fetch.call_args_list], ["hola", "perro", "nope"])
+        self.assertEqual(sorted(c.args[0] for c in fetch.call_args_list), ["hola", "nope", "perro"])
         self.assertIn("Wrote 2 cards to out.apkg (deck 'Spanish')", output)
         self.assertIn("Not found: nope", output)
         with zipfile.ZipFile("out.apkg") as package:
             package.extract("collection.anki2", self.root)
         with closing(sqlite3.connect(self.root / "collection.anki2")) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM notes").fetchone()[0], 2)
+            rows = db.execute("SELECT flds FROM notes ORDER BY id").fetchall()
+            self.assertEqual([row[0].split("\x1f")[0] for row in rows], ["hola", "perro"])
 
     def test_tsv_output_and_errors_are_reported(self):
         _, output = self.run_main("hola", "broken", "--tsv", "out.tsv")
@@ -144,10 +162,95 @@ class CommandLineTests(unittest.TestCase):
         self.assertIn("Not found: broken", output)
         self.assertIn("hello", Path("out.tsv").read_text(encoding="utf-8"))
 
+    def test_exports_never_overwrite_input_files(self):
+        for option in ("--out", "--tsv"):
+            for source in ("--file", "--offline"):
+                with self.subTest(option=option, source=source), patch("sys.stderr"), \
+                        patch.object(deck.offline, "fetch_definitions", return_value=[("Noun", "dog", [])]):
+                    path = Path("input")
+                    path.write_text("perro\n", encoding="utf-8")
+                    with self.assertRaises(SystemExit) as error:
+                        self.run_main("hola", source, str(path), option, str(path.absolute()))
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertEqual(path.read_text(encoding="utf-8"), "perro\n")
+
+    def test_clean_word_lists_and_arguments_before_deduplication(self):
+        Path("words.txt").write_text("\ufeffperro\n  # ignore\n hola \nperro\n", encoding="utf-8")
+        fetch, _ = self.run_main("  hola ", " ", "-f", "words.txt", "--tsv", "out.tsv")
+        self.assertEqual(sorted(c.args[0] for c in fetch.call_args_list), ["hola", "perro"])
+        import csv
+        with open("out.tsv", encoding="utf-8", newline="") as f:
+            next(f)
+            next(f)
+            rows = list(csv.reader(f, delimiter="\t"))
+        self.assertEqual([row[0] for row in rows], ["hola", "perro"])
+
+    def test_request_delay_is_between_attempts_even_after_errors(self):
+        import heapq
+        import threading
+        cond = threading.Condition()
+        now = 0.0
+        starts = []
+        heap = []
+        woken = 0
+
+        def fake_monotonic():
+            with cond:
+                return now
+
+        def fake_sleep(seconds):
+            nonlocal now, woken
+            with cond:
+                target = now + seconds
+                token = (target, threading.get_ident())
+                heapq.heappush(heap, token)
+                cond.notify_all()
+                while not (heap[0] == token and len(starts) >= woken + 1):
+                    if not cond.wait(timeout=1):
+                        break
+                if heap and heap[0] == token:
+                    heapq.heappop(heap)
+                if target > now:
+                    now = target
+                woken += 1
+                cond.notify_all()
+
+        def lookup(word, *args):
+            with cond:
+                starts.append((word, now))
+                cond.notify_all()
+            if word == "bad":
+                raise requests.Timeout()
+            return [("Noun", "a meaning", [])]
+
+        def fetch_many(*args, **kwargs):
+            return wiktionary.fetch_many(*args, _clock=fake_monotonic, _sleep=fake_sleep, **kwargs)
+
+        with patch("sys.argv", ["deck", "bad", "ok", "last", "--delay", "1", "--tsv", "out.tsv"]), \
+                patch.object(deck, "fetch_definitions", side_effect=lookup), \
+                patch.object(deck, "fetch_many", side_effect=fetch_many), patch("builtins.print"):
+            deck.main()
+        self.assertEqual(sorted(word for word, _ in starts), ["bad", "last", "ok"])
+        times = sorted(t for _, t in starts)
+        for earlier, later in zip(times, times[1:]):
+            self.assertGreaterEqual(later - earlier, 1.0)
+
     def test_nothing_found_exits(self):
         with self.assertRaises(SystemExit) as stop:
             self.run_main("nope")
         self.assertEqual(stop.exception.code, "No cards made.")
+
+    def test_reverse_counts_both_directions(self):
+        _, output = self.run_main("hola", "--reverse")
+        self.assertIn("Wrote 2 cards", output)
+
+    def test_invalid_options_and_paths_exit_cleanly(self):
+        for options in (("--reverse", "--tsv", "out.tsv"), ("-o", "out.apkg", "--tsv", "out.tsv"),
+                        ("-n", "0"), ("-n", "-1"),
+                        ("--delay", "nan"), ("--delay", "-1"), ("-f", "missing.txt"),
+                        ("--tsv", "missing/out.tsv"), ("--out", "missing/out.apkg")):
+            with self.subTest(options=options), patch("sys.stderr"), self.assertRaises(SystemExit):
+                self.run_main("hola", *options)
 
     def test_usage_errors(self):
         with patch("sys.stderr"):
@@ -155,6 +258,34 @@ class CommandLineTests(unittest.TestCase):
                 self.run_main()  # no words
             with self.assertRaises(SystemExit):
                 self.run_main("hola", "--offline", "missing.db")
+
+    def test_keyboard_interrupt_exits_130_without_writing_file(self):
+        import io
+        for args, target in (
+            (("deck", "hola", "perro", "-o", "out.apkg"), Path("out.apkg")),
+            (("deck", "hola", "perro", "--tsv", "out.tsv"), Path("out.tsv")),
+        ):
+            with self.subTest(target=target.name):
+                stderr = io.StringIO()
+                calls = []
+
+                def fake_fetch(word, lang, wiki, max_defs, examples, session):
+                    calls.append(word)
+                    if len(calls) == 2:
+                        raise KeyboardInterrupt
+                    return [("Interjection", "hello", [])]
+
+                with patch("sys.argv", list(args)), \
+                        patch("sys.stdout", io.StringIO()), \
+                        patch("sys.stderr", stderr), \
+                        patch.object(deck, "fetch_many", side_effect=_fast_fetch_many), \
+                        patch.object(deck, "fetch_definitions", side_effect=fake_fetch):
+                    with self.assertRaises(SystemExit) as stop:
+                        deck.main()
+
+                self.assertEqual(stop.exception.code, 130)
+                self.assertIn("Stopped. No file was written.", stderr.getvalue())
+                self.assertFalse(target.exists())
 
 
 if __name__ == "__main__":

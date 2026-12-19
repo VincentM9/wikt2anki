@@ -110,7 +110,8 @@ def list_models(url, timeout=3):
         models = [(m, was or m in loaded) for m, was in models]
     except (requests.RequestException, ValueError, KeyError, TypeError):
         pass
-    models = [m for m in models if "embed" not in m[0].lower()]
+    models = [(name, loaded) for name, loaded in models
+              if isinstance(name, str) and name.strip() and "embed" not in name.lower()]
     models.sort(key=lambda m: not m[1])  # stable, so the server's order is kept otherwise
     return models
 

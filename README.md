@@ -6,12 +6,13 @@ Each card has the word on the front. On the back are its definitions, grouped by
 
 ## Setup
 
-Use Python 3.10 or newer for the full installation, including chat mode.
+Use Python 3.11 or newer for the full installation, including chat mode. Ubuntu 22.04 ships Python 3.10, so install a newer one first (for example from the deadsnakes PPA) and run `python3.11 run.py ...`.
 
 The easiest way is `run.py`, which works on Linux, macOS and Windows. The first time you use it, it creates a virtual environment in `.venv` and installs everything. After that it runs whatever you ask with that environment, so you never have to activate it:
 
 ```sh
 python run.py chat                          # chat with an AI that builds the deck
+python run.py chat --commands-only          # edit cards without an AI or API key
 python run.py deck hello world serendipity  # make a deck from a word list
 python run.py dictionary download es        # download a language for offline lookups
 python run.py -m unittest discover tests    # run the tests
@@ -39,6 +40,21 @@ python run.py deck hello world serendipity
 
 This writes `wiktionary.apkg`. To use it, double-click the file or use **File > Import** in Anki. The cards go into a deck called "Wiktionary Vocabulary".
 
+### Edit a deck without an API key
+
+Run `python run.py chat --commands-only` to open the deck editor without signing in or starting a model server. Try these commands at the `you>` prompt:
+
+```text
+/card es: buenos días | good morning
+/preview
+/undo
+/redo
+/save greetings.apkg
+quit
+```
+
+Use `python run.py chat --commands-only --resume` to reopen the latest draft, including one started with an AI. You can also [look up words, choose meanings and make cloze cards](#commands). Dictionary lookups use Wiktionary unless you pass `--offline` and have the requested language installed.
+
 ## Usage
 
 ```sh
@@ -50,11 +66,14 @@ python run.py deck -f words.txt --lang fr --deck "French vocab"
 
 # Plain-text import file instead of a .apkg
 python run.py deck -f words.txt --tsv words.tsv
+
+# Send straight into a running Anki desktop (requires AnkiConnect add-on 2055492159)
+python run.py deck hello world serendipity --anki --deck "My vocab"
 ```
 
 ### Word lists
 
-Put one word or phrase per line. Blank lines and lines that start with `#` are skipped, and duplicates are removed, keeping the first occurrence.
+Put one word or phrase per line in a UTF-8 file. A byte-order mark is fine. The app trims surrounding whitespace, skips blank lines and comments starting with `#`, and keeps the first occurrence of each spelling. Case matters.
 
 ```text
 # chapter 3
@@ -63,7 +82,7 @@ ephemeral
 red herring
 ```
 
-You can give words on the command line and `--file` together.
+You can give words on the command line and `--file` together. Choose one of `--out`, `--tsv` or `--anki`, and use a different path from your word list and offline database.
 
 ### Options
 
@@ -74,11 +93,14 @@ You can give words on the command line and `--file` together.
 | `-d`, `--deck` | `Wiktionary Vocabulary` | Name of the Anki deck |
 | `-o`, `--out` | `wiktionary.apkg` | Path of the `.apkg` file to write |
 | `--tsv` | | Write a tab-separated file for Anki's **File > Import** instead of a `.apkg` |
+| `--anki` | off | Send cards directly to a running Anki desktop via AnkiConnect (code `2055492159`) instead of writing a file |
 | `-n`, `--max-defs` | `3` | Maximum number of definitions per word |
 | `--no-examples` | off | Leave out usage examples |
+| `--no-follow-forms` | off | Don't follow inflected-form definitions (such as "simple past of go") to their dictionary form |
 | `--reverse` | off | Also make definition → word cards (`.apkg` only) |
 | `--legacy-guid-lang` | `en` | Language that uses the older note IDs when updating an existing `.apkg` deck (also available in chat mode) |
-| `--delay` | `0.5` | Seconds to wait between requests |
+| `--delay` | `0.25` | Minimum seconds between request starts across all workers |
+| `--workers` | `3` | Concurrent online lookups (`1` to `3`) |
 | `--wiki` | `en` | Which Wiktionary to query. Only `en` works at present (see [Limitations](#limitations)) |
 | `--offline [DB]` | off | Look words up in a local database instead of online (see [Offline mode](#offline-mode)). `DB` defaults to `data/wiktionary.db` |
 
@@ -277,11 +299,11 @@ Logging starts after sign-in and draft selection. The file includes the provider
 
 ### Continuing a previous conversation
 
-Type `/continue` for a recap of the latest saved conversation, or ask “Continue our last chat and remind me which words we were working on.” To choose an older session, type `/history` and then `/continue` followed by its filename.
+Type `/history` to list saved conversations locally. Use `/continue` for a recap of the latest saved conversation, or `/continue` followed by a filename to select an older session.
 
-“Continue the work you were doing from the chat log” brings the last substantive conversation into the current request. All models, including local ones, receive the `list_chat_logs` and `read_chat_log` tools from the first turn. A general history request lets the model look back through earlier sessions. Selecting a specific filename shares that conversation. If the model requests broader access, the interactive chat can ask you first.
+`/continue` shares an excerpt of the selected conversation with the current model, including when you use a cloud provider. Mentioning a previous conversation in an ordinary message does not automatically attach it. Selecting one chat does not grant access to all other logs.
 
-Selecting a log sends an excerpt of that conversation to the current model. During this chat the model can read more of the selected log, including tool results, in small pages. This works across providers and with `--no-log`. To bring back the actual cards too, start chat with `--resume` and select the corresponding log.
+During this chat the model can read more of the selected log, including tool results, in small pages. This works across providers and with `--no-log`. To bring back the actual cards too, start chat with `--resume` and select the corresponding log.
 
 Type `/clear` to start fresh in the same chat. It erases the current session’s saved transcript and clears the model’s conversation, including any attached log or compaction summary. New messages go into the same log file when logging is enabled. Your deck, drafts, and other sessions’ logs are kept.
 
@@ -297,16 +319,22 @@ Compaction runs locally on the messages sent to the model. The saved JSONL trans
 
 ### Commands
 
-Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` to skip deck checkpoints. Use `/save` to export an Anki package or TSV.
+Chat automatically checkpoints your deck under `WIKT2ANKI_DATA` (default `data/`) as you edit. Online lookups save each change immediately. Offline lookups save every 100 changes and at the end of the batch, including when you press Ctrl+C.
+
+Interactive startup offers to resume the latest draft. Use `python run.py chat --resume` to restore it directly, or pass the draft ID printed when you exit. The draft includes selected meanings and examples. Use `--no-draft` to skip deck checkpoints. Use `/save` to export an Anki package or TSV.
 
 You can also change the deck yourself with commands. They don't use the AI, so they're instant, free, and keep working if your key stops working. Type `/help` to see them:
 
 | Command | What it does |
 |---|---|
 | `/add es: hola, gracias, buenos días` | Look up words and add them. The prefix (`es:`, `fr:`, ...) picks the language; without one, `/add` uses the language of the last lookup. |
-| `/add words.txt` | Add every word in a text file, one per line, like `deck -f`. This is the way to add hundreds of words: asking the AI for that many in one message works badly. |
+| `/card es: gracias \| thank you` | Add a custom card without a lookup. The first vertical bar separates the front from the answer. Existing cards with the same front and language are kept. |
+| `/add-file words.txt` | Look up words from a text file, one per line, like `deck -f`. Lookups may go online. |
+| `/remove-file words.txt` | Remove the words listed in a text file. `/add` and `/remove` treat words as literal text even when a file has the same name. |
 | `/remove gracias` | Remove words (`/remove es: hola` if the word is in the deck in more than one language). |
 | `/list` | Show the words in the deck. |
+| `/undo`, `/redo` | Step through the last 20 deck edits in this session. Each command or AI turn counts as one edit, even if it changed many cards. A new edit clears redo. Exported files and your known-word list are independent of undo. |
+| `/auto on` | Opt in to automatic replies to recognized batch prompts. This is off by default. Use `/auto off` to stop automatic replies. |
 | `/preview es: banco` | Show the front, numbered meanings, examples and source. Use `/preview` alone for the last word added, or `/preview --reverse es: banco` to check the reverse question. |
 | `/keep es: banco 2` | Choose which meanings to export. Use `2,3` to keep several or `all` to restore them. The numbers stay the same after editing. |
 | `/mine es: episode.srt` | Choose words from Spanish or English subtitles (`es:` or `en:`). The exported card includes the original sentence, filename and timestamp. Enter cancels before lookup. |
@@ -314,10 +342,28 @@ You can also change the deck yourself with commands. They don't use the AI, so t
 | `/cloze fr: pomme` | Choose an example or subtitle sentence, enter the exact text to hide, and choose an occurrence if it repeats. Saving as `.apkg` adds a separate fill-in-the-blank note. |
 | `/pronounce es: casa` | Add Spanish IPA and an available recording. Choose a regional variant when offered. The first lookup uses Kaikki and Wikimedia Commons, then caches the result for offline reuse. The `.apkg` includes the recording and credits. |
 | `/save words.apkg` | Save the deck as an Anki package, or as `.tsv`. Use `/save --reverse words.apkg` to include definition → word cards. |
+| `/send My deck` | Send cards straight into a running Anki desktop via AnkiConnect (defaults to `Wiktionary Vocabulary`; use `/send --reverse My deck` for reverse cards). Marks the deck saved only if every card succeeds. |
 | `/languages`, `/download es`, `/update` | Manage the languages for offline lookups (see [Offline mode](#offline-mode)). |
 | `/update app` | Update wikt2anki from GitHub. |
 
 Separate words with commas. Spaces work too when there are no phrases (`/add perro gato`). The AI is told about changes you make with commands the next time you send it a message.
+
+## Desktop app
+
+Launch the standalone desktop interface (styled after the GNOME 2 Human Interface Guidelines 2.32):
+
+```sh
+python run.py gui              # native desktop window (falls back to browser)
+python run.py gui --browser    # force opening in the default web browser
+```
+
+The first time you run `python run.py gui`, `run.py` automatically installs the GUI dependencies from `requirements-gui.txt` into `.venv` (tracked with a separate stamp file so CLI commands stay lightweight).
+
+- **Linux download note:** On Linux, `pywebview` uses the Qt WebEngine backend (`PyQt6` and `PyQt6-WebEngine`), which downloads roughly ~100–200 MB of Qt libraries the first time you run `python run.py gui`.
+- **Browser fallback:** If no graphical display is available (for example over SSH or on a headless machine) or the native webview backend cannot start, wikt2anki prints the reason and serves the GUI on `127.0.0.1` (a free local port), opening it in your default browser.
+- **Single window:** Because deck tools keep session state in memory, only one window or tab can edit the deck at a time. Ownership is claimed only when a browser window's live WebSocket connects (so plain HTTP requests and reloads never lock you out), released on disconnect, and the newest window wins: the previous window stops receiving updates and shows a notice allowing you to reload and take over.
+- **What works:** Commands-only mode works with no API key (`/add`, `/card`, `/remove`, `/save`, `/send`, `/undo`, `/redo`, etc.). Open **Edit → Preferences** to switch between online and offline dictionary modes or configure an AI provider (`claude`, `openai`, `gemini`, `openrouter`, or a local server) and save API keys to `.env`. The right-top card preview renders front and back inside a sandboxed `<iframe srcdoc>` using the same `CARD_CSS` and templates as `.apkg` exports. Saved drafts are offered on startup and via **Deck → Open Draft...**.
+- **Keyboard shortcuts:** Standard `Ctrl` shortcuts work (`Ctrl+N`, `Ctrl+O`, `Ctrl+S`, `Shift+Ctrl+S`, `Ctrl+M`, `Ctrl+Q`, `Ctrl+Z`, `Shift+Ctrl+Z`, `Delete` outside text fields, `F1` for help, `Escape` to cancel a running task). Native GTK underline mnemonics (`Alt+letter`) are best-effort in web views because browsers and Qt WebEngine do not reliably expose them.
 
 ## Offline mode
 
@@ -374,6 +420,7 @@ Offline cards are a little different from online ones:
 
 - **Examples:** foreign-language examples include their English translation, for example "manger une pomme — eat an apple".
 - **Capitalisation:** if a word isn't found as typed, the lookup tries other capitalisations, so `haus` finds `Haus`.
+- **Inflected forms:** databases built with newer versions store `form_of` links and follow inflected forms to their dictionary form just like online lookups. Existing databases have no lemma info until rebuilt.
 - **Up to date:** the data is only as current as your download. `/languages` shows how old it is and whether kaikki.org has newer data.
 
 `data/wiktionary.db` and the downloaded files are large. `.gitignore` keeps them out of git. To keep the data somewhere else, set the `WIKT2ANKI_DATA` environment variable to a folder.
@@ -398,32 +445,47 @@ The "Not found" list at the end includes words that have no entry in the chosen 
 
 Note IDs distinguish the deck, word and language. With the same deck name and options, you can regenerate and re-import a package without duplicating notes. English keeps the older word-only IDs by default. **If you previously imported a non-English deck**, pass `--legacy-guid-lang fr` (or its original language) on every export for that deck, including in chat mode. This lets Anki match your old notes and preserve their review history. Older IDs did not distinguish different languages for the same spelling; only one language can inherit those IDs in a given deck.
 
+If a deck name, word or language code contains `__` or starts or ends with `_`, its note ID may differ from older exports to avoid collisions. Back up your Anki collection and check for duplicates when re-importing those decks.
+
 Running with and without `--reverse` uses two different note types. Pick one setting for each deck and keep using it.
 
-### `.apkg` or `--tsv`
+### `.apkg`, `--tsv`, or `--anki` (AnkiConnect)
 
-- **`.apkg`** (the default) includes the note type, its styling and the deck. Importing it is a single step.
-- **`--tsv`** writes plain text with three columns: Word, Definition (as HTML) and Source. Use it if you want to map the columns onto your own note type when you import. Anki 2.1.54 and later read the header lines in the file and set the separator and HTML options for you.
+- **`.apkg`** (the default) includes the note type, its styling (with light and night mode support for both word and cloze cards) and the deck. Importing it is a single step.
+- **`--tsv`** writes plain text with three columns: Word, Definition (as semantic HTML using headings, numbered lists and blockquotes so it stays readable unstyled) and Source. Use it if you want to map the columns onto your own note type when you import. Anki 2.1.54 and later read the header lines in the file and set the separator and HTML options for you.
+- **`--anki` / `/send`** sends cards straight into a running Anki desktop using the [AnkiConnect](https://ankiweb.net/shared/info/2055492159) add-on (code `2055492159`), without writing a file. By default it connects to `http://127.0.0.1:8765`; you can override this with `ANKICONNECT_URL`, but only local loopback addresses (`http://127.0.0.1`, `http://localhost`, or `http://[::1]`) are allowed. It creates the deck and note type if they are missing (never modifying an existing note type), uploads cached pronunciation audio before adding cards, and checks reachability before running `deck` lookups.
+  - **Mixing `.apkg` and AnkiConnect:** notes created via AnkiConnect receive Anki-generated GUIDs instead of the `.apkg` GUIDs. Sending repeatedly through AnkiConnect matches existing notes in the same deck and note type by their `Word` field and updates their `Definition` and `Source` fields, avoiding duplicates for AnkiConnect-to-AnkiConnect sends. However, mixing `.apkg` imports and AnkiConnect for the same deck can create duplicate notes.
+
+In both formats, Wiktionary source URLs are exported as clickable "Wiktionary" links; custom cards keep plain text sources.
 
 For same-spelling words in multiple languages, use `.apkg` for repeat imports. TSV has no note IDs: select **Duplicate** for existing notes when importing a new multilingual TSV to keep both entries.
 
 ## Project layout
 
 ```
-run.py                  sets up .venv and runs a command: chat, deck or dictionary
+run.py                  sets up .venv and runs a command: chat, gui, deck or dictionary
 requirements.txt
+requirements-gui.txt    optional desktop GUI dependencies (installed on `run.py gui`)
 data/                   the offline dictionary (wiktionary.db), not in git
 tests/                  unit and end-to-end tests: python run.py -m unittest discover tests
 wikt2anki/
   __main__.py           python -m wikt2anki <command>
+  ui.py                 pluggable prompt frontend and OutputRouter
+  gui/                  standalone NiceGUI desktop app (GNOME 2 HIG style)
+    app.py                NiceGUI windows, menus, toolbar, dialogs, shortcuts
+    model.py              framework-free view-model, prompt bridge, session guard
+    theme.py              GNOME 2 HIG palette and CSS overrides
   deck.py               the deck command
+  wordlist.py           reading and deduplicating words for deck and chat
   cards.py              writing .apkg and .tsv files
+  anki_connect.py       sending cards to a running Anki desktop via AnkiConnect
   paths.py              where the data and .env are kept
   app_update.py         /update app
   chat/                 the chat command
     app.py                start-up and the chat loop
     tools.py              the deck being built and the tools the AI can call
     commands.py           /add, /remove, /save, ...
+    edits.py              session undo and redo
     providers.py          Claude, OpenAI, Gemini, OpenRouter: clients, keys, tool loops
     local.py              finding local model servers
     auth.py               the .env file and OpenRouter browser login
@@ -445,8 +507,8 @@ wikt2anki/
 
 - **Definitions come only from English Wiktionary.** The script uses Wiktionary's REST definition API, which exists only on en.wiktionary.org. Other wikis respond with HTTP 501, so `--wiki fr` and similar values make every word fail.
 - **Reverse cards** show the selected definitions on the question side and reveal the word and its examples on the answer side. A dictionary gloss can itself mention the word. Use `/preview --reverse` to check it.
-- **Rate limits.** The script waits `--delay` seconds between requests. If Wiktionary still responds with "too many requests" (HTTP 429), the script waits for the time the server asks for, up to 60 seconds, and retries once. If you see repeated errors, increase `--delay`.
-- **Only the first definitions are used.** The script takes the first `--max-defs` definitions in page order, which can include entries such as "plural of …". To get more definitions, raise `-n`.
+- **Rate limits.** Online lookups run up to `--workers` requests at a time (default `3`, max `3`) and enforce `--delay` seconds (default `0.25`) between request starts across all workers, staying within Wikimedia's published limits. If Wiktionary still responds with "too many requests" (HTTP 429), all workers pause for the time the server asks for, up to 60 seconds, and the request is retried once. If you see repeated errors, increase `--delay` or lower `--workers`.
+- **Only the first definitions are used.** The script takes the first `--max-defs` definitions in page order. If all of those are inflected-form definitions (such as "simple past of go"), it also looks up up to two dictionary forms (one level deep) and appends up to `--max-defs` definitions for each, labelled with the dictionary form (e.g. `VERB — GO`), unless `--no-follow-forms` is passed. To get more definitions for the word itself, raise `-n`.
 
 ## Acknowledgements
 

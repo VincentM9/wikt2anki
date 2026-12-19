@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -13,7 +14,24 @@ import anthropic
 import openai
 
 from wikt2anki.chat import app, commands, known, local, models, providers, tools, transcript
+from wikt2anki.dictionary import wiktionary
 from wikt2anki.paths import DEFAULT_DB
+
+
+def _fast_fetch_many(*args, **kwargs):
+    lock = threading.Lock()
+    now = 0.0
+
+    def clock():
+        with lock:
+            return now
+
+    def sleep(seconds):
+        nonlocal now
+        with lock:
+            now += seconds
+
+    return wiktionary.fetch_many(*args, _clock=clock, _sleep=sleep, **kwargs)
 
 try:  # the HTTP library the API clients are built on
     http_lib = importlib.import_module("httpx2")
@@ -69,7 +87,8 @@ class ToolLoopTests(unittest.TestCase):
         self.assertEqual(sent["messages"][0], {"role": "system", "content": tools.SYSTEM})
         self.assertEqual({t["function"]["name"] for t in sent["tools"]},
                          {"lookup_words", "create_cards", "remove_words", "list_words", "save_deck",
-                          "word_frequency", "common_words", "web_search", "read_web_page"})
+                          "word_frequency", "common_words", "add_common_words", "add_words_from_text",
+                          "web_search", "read_web_page"})
 
     def test_claude_loop_mirrors_history_and_shows_refusals(self):
         call = NS(type="tool_use", id="call_1", name="list_words", input={})
@@ -167,13 +186,13 @@ class ProviderTests(unittest.TestCase):
         self.assertEqual(client.get.call_args.args[0], "/key")
         client.models.list.assert_not_called()
 
-    def test_check_key_unreachable_exits(self):
+    def test_check_key_unreachable_reports_connection_error(self):
         client = Mock(api_key="local", base_url="http://localhost:11434/v1/")
         client.models.list.side_effect = connection_error(openai)
-        with self.assertRaisesRegex(SystemExit, "ollama serve"):
+        with self.assertRaisesRegex(RuntimeError, "ollama serve"):
             providers.check_key(openai, client)
         client.api_key = "sk-x"
-        with self.assertRaisesRegex(SystemExit, "internet connection"):
+        with self.assertRaisesRegex(RuntimeError, "internet connection"):
             providers.check_key(openai, client)
 
 
@@ -576,14 +595,20 @@ class DeckToolTests(unittest.TestCase):
         dictionary = tools.CardEntry([("Interjection", "hello", [])], "dictionary")
         tools.cards["hola", "es"] = dictionary
         with patch.object(tools, "checkpoint") as checkpoint, patch("builtins.print"):
+            invalid = tools.create_cards.call({"lang": "ES", "entries": [
+                {"front": "x", "back": "valid"},
+                {"front": " ", "back": "missing front"},
+            ]})
+            self.assertIn("Card 2 needs", invalid)
+            self.assertEqual(tools.cards, {("hola", "es"): dictionary})
+            checkpoint.assert_not_called()
             result = tools.create_cards.call({"lang": "ES", "entries": [
                 {"front": "hola", "back": "overwrite"},
-                {"front": " ", "back": "missing front"},
                 {"front": "x", "back": "A < B"},
                 {"front": "x", "back": "duplicate"},
             ]})
         self.assertIn("Added 1 custom card(s)", result)
-        self.assertIn("Card 2 needs", result)
+
         self.assertEqual(result.count("already exists"), 2)
         self.assertTrue(tools.unsaved)
         self.assertIs(tools.cards["hola", "es"], dictionary)
@@ -606,7 +631,7 @@ class DeckToolTests(unittest.TestCase):
         with patch.object(tools, "offline_db", None), \
                 patch.object(tools, "fetch_definitions",
                              side_effect=tools.requests.ConnectionError("no network")), \
-                patch("time.sleep"), patch("builtins.print"):
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
             result = tools.lookup_words.call({"words": ["hola", "  "], "lang": "es"})
         self.assertIn("hola: error (no network)", result)
         self.assertIn("Deck now has 0 word(s)", result)
@@ -648,6 +673,181 @@ class DeckToolTests(unittest.TestCase):
         self.assertIn("Usage: /download es", output)
         self.assertIn("You're in online mode", output)
         self.assertIn("save it before restarting", output)
+
+
+class AutoContinueAndBulkToolTests(unittest.TestCase):
+    """Auto-continue for multi-step replies, paginated deck listing, and bulk word tools."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        for module, attr, value in [
+            (known, "DATA_DIR", temp.name),
+            (tools, "cards", {}),
+            (tools, "unsaved", False),
+            (tools, "offline_db", None),
+            (tools, "draft", None),
+            (providers, "auto_continue", True),
+        ]:
+            patcher = patch.object(module, attr, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_needs_continuation_distinguishes_pauses_from_completion(self):
+        pauses = [
+            "Added 40 words. Do you want me to continue?",
+            "Should I proceed with the next batch?",
+            "Ready for the next batch?",
+        ]
+        done_or_clarify = [
+            "Want me to add more thematic cards to expand the deck?",
+            "Say the word and I'll keep going.",
+            "If you want them mined, I can continue.",
+            "Do you want me to go ahead now?",
+            "I can't reach that site. Should I proceed with the next batch?",
+            "Your deck is empty.",
+            "Done! Deck now has 50 words. Tell me if you want it saved.",
+            "Which language do you want?",
+            "I can't download that copyrighted book. Want a summary instead?",
+            "",
+        ]
+        for text in pauses:
+            with self.subTest(pause=text):
+                self.assertTrue(providers.needs_continuation(text))
+        for text in done_or_clarify:
+            with self.subTest(done=text):
+                self.assertFalse(providers.needs_continuation(text))
+
+    def test_openai_auto_continues_and_stops_when_done_or_stalled(self):
+        client = MagicMock()
+        msg = ToolLoopTests.openai_message
+        client.chat.completions.create.side_effect = [
+            msg("Starting batch 1.", [("list_words", "{}")]),
+            msg("Added batch 1. Want me to add more?"),
+            msg("Starting batch 2.", [("list_words", "{}")]),
+            msg("Finished adding all requested words."),
+        ]
+        messages = [{"role": "user", "content": "add all words"}]
+        with patch("builtins.print"):
+            providers.run_turn_openai(client, "model", messages)
+        self.assertEqual(client.chat.completions.create.call_count, 4)
+        self.assertEqual(messages[-1]["content"], "Finished adding all requested words.")
+        self.assertIn({"role": "user", "content": providers.CONTINUE_NUDGE}, messages)
+
+        # If a nudge yields no tool calls, it stops immediately instead of looping forever.
+        client.chat.completions.create.reset_mock()
+        client.chat.completions.create.side_effect = [
+            msg("Should I proceed with the next batch?"),
+            msg("Ready for the next batch?"),
+        ]
+        stalled = [{"role": "user", "content": "mine site"}]
+        with patch("builtins.print"):
+            providers.run_turn_openai(client, "model", stalled)
+        self.assertEqual(client.chat.completions.create.call_count, 2)
+
+        # Respects /auto off.
+        with patch("builtins.print"):
+            commands.run_command("/auto off")
+        self.assertFalse(providers.auto_continue)
+        client.chat.completions.create.reset_mock()
+        client.chat.completions.create.side_effect = [msg("Want me to continue?")]
+        paused = [{"role": "user", "content": "go"}]
+        with patch("builtins.print"):
+            providers.run_turn_openai(client, "model", paused)
+        self.assertEqual(client.chat.completions.create.call_count, 1)
+        with patch("builtins.print"):
+            commands.run_command("/auto on")
+            commands.run_command("/auto bogus")
+        self.assertTrue(providers.auto_continue)
+
+    def test_claude_auto_continues_until_finished(self):
+        call = NS(type="tool_use", id="c1", name="list_words", input={})
+        first = MagicMock()
+        first.__iter__.return_value = iter([
+            NS(content=[call], stop_reason="tool_use"),
+            NS(content=[NS(type="text", text="Added batch 1. Do you want me to continue?")],
+               stop_reason="end_turn"),
+        ])
+        first.generate_tool_call_response.side_effect = [
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "ok"}]},
+            None,
+        ]
+        second = MagicMock()
+        second.__iter__.return_value = iter([
+            NS(content=[NS(type="text", text="All done.")], stop_reason="end_turn"),
+        ])
+        second.generate_tool_call_response.return_value = None
+        client = MagicMock()
+        client.beta.messages.tool_runner.side_effect = [first, second]
+        messages = [{"role": "user", "content": "build deck"}]
+        with patch("builtins.print"):
+            providers.run_turn_claude(client, "claude-model", messages)
+        self.assertEqual(client.beta.messages.tool_runner.call_count, 2)
+        self.assertIn({"role": "user", "content": providers.CONTINUE_NUDGE}, messages)
+        self.assertEqual(messages[-1]["content"][0].text, "All done.")
+
+    def test_list_words_paginates_large_decks_and_slash_list_shows_all(self):
+        for i in range(125):
+            tools.cards[f"w{i}", "es"] = tools.CardEntry([("Noun", f"def{i}", [])], "src")
+        page1 = tools.list_words.call({})
+        self.assertIn("Words 1-100 of 125:", page1)
+        self.assertIn("Call list_words(start=100) for more.", page1)
+        self.assertNotIn("w100 (es)", page1)
+        page2 = tools.list_words.call({"start": 100})
+        self.assertIn("Words 101-125 of 125:", page2)
+        self.assertNotIn("Call list_words", page2)
+        with patch("builtins.print") as printed:
+            commands.run_command("/list")
+        full = printed.call_args.args[0]
+        self.assertIn("125 word(s):", full)
+        self.assertIn("w124 (es)", full)
+
+    def test_large_lookup_summary_and_add_command_count(self):
+        words = [f"word{i}" for i in range(35)]
+        def fake_defs(word, lang, max_defs=3, session=None):
+            return [("Noun", f"meaning of {word}", [])] if word != "word34" else []
+        with patch.object(tools, "fetch_definitions", side_effect=fake_defs), \
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print") as printed:
+            result = tools.lookup_words.call({"words": words, "lang": "es"})
+            self.assertIn("Added 34 word(s).", result)
+            self.assertIn("Not found (1): word34.", result)
+            self.assertEqual(len(result.splitlines()), 1)
+            tools.cards.clear()
+            commands.run_command("/add es: " + ", ".join(words))
+        out = "\n".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("Added 34 of 35 word(s).", out)
+
+    def test_add_common_words_skips_known_and_existing_words(self):
+        known.vocabulary("es", ["de"])
+        tools.cards["la", "es"] = tools.CardEntry([("Article", "the", [])], "src")
+        with patch("wordfreq.available_languages", return_value=["es"]), \
+                patch("wordfreq.iter_wordlist", return_value=iter(["de", "la", "casa", "perro"])), \
+                patch.object(tools, "fetch_definitions",
+                             side_effect=lambda w, *a, **kw: [("Noun", f"{w} gloss", [])]), \
+                patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
+            result = tools.add_common_words.call({"lang": "es", "count": 2})
+        self.assertIn("casa: added.", result)
+        self.assertIn("perro: added.", result)
+        self.assertNotIn("de: added.", result)
+        self.assertEqual(list(tools.cards), [("la", "es"), ("casa", "es"), ("perro", "es")])
+
+    def test_add_words_from_text_pages_preserve_all_unique_words(self):
+        passage = "Alpha beta alpha, gamma! Delta epsilon zeta eta."
+        for max_words in (1, 2, 3, 7, 10):
+            with self.subTest(max_words=max_words):
+                tools.cards.clear()
+                offset = 0
+                with patch.object(tools, "fetch_definitions",
+                                  side_effect=lambda w, *a, **kw: [("Noun", w, [])]), \
+                        patch.object(tools, "fetch_many", side_effect=_fast_fetch_many), patch("builtins.print"):
+                    for _ in range(10):
+                        res = tools.add_words_from_text.call({
+                            "text": passage, "lang": "en", "max_words": max_words, "offset": offset})
+                        if "offset=" not in res:
+                            break
+                        offset = int(res.split("offset=")[1].split()[0])
+                self.assertEqual([w for w, _ in tools.cards],
+                                 ["Alpha", "beta", "gamma", "Delta", "epsilon", "zeta", "eta"])
 
 
 if __name__ == "__main__":

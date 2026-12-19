@@ -1,6 +1,7 @@
 """python -m wikt2anki <command> [options]  (python run.py <command> does the same in .venv)
 
     chat         chat with an AI that picks words and builds the deck
+    gui          open the standalone desktop GUI
     deck         look up a list of words and write a deck
     dictionary   the offline dictionary: download, update, build, lookup, languages
 """
@@ -10,6 +11,7 @@ import sys
 
 COMMANDS = {
     "chat": "wikt2anki.chat.app",
+    "gui": "wikt2anki.gui.app",
     "deck": "wikt2anki.deck",
     "dictionary": "wikt2anki.dictionary.cli",
 }
@@ -24,7 +26,16 @@ def main(argv=None):
         print(__doc__.strip(), file=sys.stderr)
         return 0 if command in (None, "-h", "--help", "help") else 2
     sys.argv = [f"run.py {command}", *argv[1:]]  # so --help shows how to run it
-    importlib.import_module(COMMANDS[command]).main()
+    module = importlib.import_module(COMMANDS[command])
+    if command == "dictionary":
+        from .app_update import exit_on_failure
+        token = exit_on_failure.set(True)
+        try:
+            module.main()
+        finally:
+            exit_on_failure.reset(token)
+    else:
+        module.main()
     return 0
 
 

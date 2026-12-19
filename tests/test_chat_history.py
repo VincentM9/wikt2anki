@@ -71,9 +71,9 @@ class ChatHistoryTests(unittest.TestCase):
             if len(seen) == 1:
                 raise RuntimeError("lost connection")
             messages.append({"role": "assistant", "content": "ok"})
-        self.chat(["Continue our last chat and add five words", "retry", "thanks"], turn)
+        self.chat(["/continue", "retry", "thanks"], turn)
         self.assertIn("Use 40 travel words", seen[0])
-        self.assertTrue(seen[0].endswith("add five words"))
+        self.assertIn("Summarize", seen[0])
         self.assertIn("Use 40 travel words", seen[1])
         self.assertEqual(seen[2], "thanks")
 
@@ -148,8 +148,8 @@ class ChatHistoryTests(unittest.TestCase):
                            choices=[{"index": 0, "finish_reason": reason, "message": message}])
             for reason, message in [("tool_calls", {"role": "assistant", "tool_calls": calls}),
                                     ("stop", {"role": "assistant", "content": "Continuing the verb deck."})]]
-        self.chat(["continue the work you were doing from the chat log"], providers.run_turn_openai,
-                  client=client)
+        with patch("sys.stdin.isatty", return_value=False):
+            self.chat(["/continue"], providers.run_turn_openai, client=client)
         initial, followup = send.call_args_list
         self.assertEqual({t["function"]["name"] for t in initial.kwargs["tools"]},
                          {"list_chat_logs", "read_chat_log"})
@@ -157,9 +157,9 @@ class ChatHistoryTests(unittest.TestCase):
         self.assertIn(work.name, prompt)
         self.assertIn("Include every variant and tense", prompt)
         results = {m["tool_call_id"]: m["content"] for m in followup.kwargs["messages"] if m["role"] == "tool"}
-        self.assertIn(failed.name, results["list"])
+        self.assertIn("Ask the user", results["list"])
         self.assertIn("Looked up viajé", results["work"])
-        self.assertIn("I cannot access", results["failed"])
+        self.assertIn("Ask the user", results["failed"])
 
     def test_tools_are_callable_on_first_turn_and_lazy_about_disclosure(self):
         self.log("chat-past.jsonl", {"event": "user", "text": "my private lesson"})
@@ -186,6 +186,23 @@ class ChatHistoryTests(unittest.TestCase):
         turn.assert_not_called()
         self.assertIn("Unknown chat log", out)
         self.assertNotIn("private", out)
+
+    def test_prose_does_not_authorize_history(self):
+        self.log("chat-secret.jsonl", {"event": "user", "text": "private"})
+        for prompt in ("Continue our last chat", "Read previous chat logs but do not share them"):
+            with self.subTest(prompt=prompt):
+                turn = Mock()
+                self.chat([prompt], turn)
+                self.assertEqual(turn.call_args.args[2][-1]["content"], prompt)
+
+    def test_latest_never_falls_back_to_failed_continuations(self):
+        for prompt in ("/continue missing", "Continue the work from chat log",
+                       "Continue our last chat and add five words"):
+            with self.subTest(prompt=prompt):
+                self.log("chat-only.jsonl", {"event": "user", "text": prompt}, {"event": "error"})
+                turn = Mock()
+                self.chat(["/continue latest"], turn)
+                turn.assert_not_called()
 
     def test_current_log_excluded_with_relative_data_path(self):
         prior = self.log("chat-older.jsonl", {"event": "user", "text": "make cards"})

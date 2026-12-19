@@ -19,6 +19,10 @@ _LIMIT = re.compile(
     re.I | re.S)
 
 
+class SyntheticPrompt(dict):
+    """A provider-compatible message that never starts a real user turn."""
+
+
 class ContextTooLarge(Exception):
     pass
 
@@ -61,6 +65,7 @@ def configure_threshold(budget, value, data_dir):
                 staged = Path(staging) / "autocompact.txt"
                 staged.write_text("off\n" if budget.percent is None else f"{budget.percent}\n",
                                   encoding="utf-8")
+                staged.chmod(0o600)
                 staged.replace(folder / "autocompact.txt")
         except OSError as e:
             print(f"Couldn't save the setting for future chats. {e}")
@@ -148,6 +153,11 @@ def recap(previous, removed, budget):
     return "\n".join(filter(None, (goals_text, work_text, note)))
 
 
+def _retry_delay(failures):
+    """Retry after one reply for lazy loads; back off unsupported endpoints."""
+    return 2 ** min(4, max(0, failures - 2))
+
+
 class ContextBudget:
     def __init__(self, client, system, tool_list, *, provider=None, model=None, window=None):
         self.client, self.provider, self.model = client, provider, model
@@ -160,8 +170,11 @@ class ContextBudget:
         self.window = window
         self.percent = COMPACT_PERCENT
         self.lookup_pending = window is None and provider is not None
-        self.retry_after_load = self.lookup_pending and provider == "local"
-        self.counter = {"claude": "claude", "local": "chat"}.get(provider)
+        self.lookup_attempts = 0
+        self.replies_until_lookup = 0
+        self.default_counter = {"claude": "claude", "local": "chat"}.get(provider or "")
+        self.counter = self.default_counter
+        self.counter_failures = self.replies_until_count = 0
         self.reset_usage()
 
     def reset_usage(self):
@@ -175,9 +188,13 @@ class ContextBudget:
         self.used_tokens = None
         if context_window.positive(input_tokens):
             self.used_tokens = input_tokens + (context_window.positive(output_tokens) or 0)
-        if self.retry_after_load and not self.window:
-            self.lookup_pending = True
-        self.retry_after_load = False
+        if self.replies_until_count:
+            self.replies_until_count -= 1
+            if not self.replies_until_count:
+                self.counter = self.default_counter
+        if not self.window and self.replies_until_lookup:
+            self.replies_until_lookup -= 1
+            self.lookup_pending = self.replies_until_lookup == 0
 
     def token_count(self, messages):
         if self.counter:
@@ -188,6 +205,7 @@ class ContextBudget:
                 try:
                     result = api.post("/chat/completions/input_tokens", body=body, cast_to=object)
                     if context_window.positive(result.get("input_tokens")):
+                        self.counter_failures = 0
                         return result["input_tokens"], "counted"
                 except context_window.METADATA_ERRORS:
                     pass
@@ -201,20 +219,27 @@ class ContextBudget:
                             "messages": context_window.anthropic_messages(messages)}
                     count = api.post("/messages/count_tokens", body=body, cast_to=object).get("input_tokens")
                 if context_window.positive(count):
+                    self.counter_failures = 0
                     return count, "counted"
             except context_window.METADATA_ERRORS:
                 pass
             self.counter = None
-        if self.used_tokens and any(msg is self.last_reply for msg in reversed(messages)):
+            self.counter_failures += 1
+            self.replies_until_count = _retry_delay(self.counter_failures)
+        latest = next((msg for msg in reversed(messages) if msg["role"] == "assistant"), None)
+        if self.used_tokens and latest is self.last_reply:
             return self.used_tokens, "reported"
         return None, None
 
     def compact(self, messages, *, rejected=False):
         if not rejected and self.percent is None:
             return False
-        if self.lookup_pending and not rejected:
+        if self.lookup_pending and not rejected and not self.window:
             self.window = context_window.window_tokens(self.client, self.provider, self.model)
             self.lookup_pending = False
+            if not self.window:
+                self.lookup_attempts += 1
+                self.replies_until_lookup = _retry_delay(self.lookup_attempts)
         count = method = None
         if not rejected:
             if not self.window:
@@ -230,7 +255,8 @@ class ContextBudget:
                 and messages[1]["role"] == "assistant" and isinstance(messages[1]["content"], str)):
             start, previous = 2, messages[1]["content"]
         users = [i for i in range(start, len(messages))
-                 if messages[i]["role"] == "user" and isinstance(messages[i]["content"], str)]
+                 if messages[i]["role"] == "user" and isinstance(messages[i]["content"], str)
+                 and not isinstance(messages[i], SyntheticPrompt)]
         if not users:
             return False
         latest = users[-1]

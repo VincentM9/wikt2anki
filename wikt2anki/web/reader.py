@@ -35,17 +35,23 @@ def read_jina(url, timeout=30):
     if error and int(error.group(1)) >= 400:
         raise WebError("unavailable", f"the site returned error {error.group(1)}"
                        f"{error.group(2).rstrip()}")
-    title = re.search(r"^Title:\s*(.*)$", body, re.M)
+    if re.search(r"^Warning:.*\btruncated\b", header, re.M | re.I):
+        raise WebError("unavailable", "Jina returned truncated content")
+    title = re.search(r"^Title:[ \t]*(.*)$", header, re.M)
     content = body.split("Markdown Content:", 1)[1] if "Markdown Content:" in body else body
+    if not content.strip():
+        raise WebError("unavailable", "Jina returned no content")
     return {"title": title.group(1).strip() if title else None, "url": url,
             "text": content.strip()}
 
 
 def read_exa(url, timeout=30, *, max_characters=20000):
     text = exa_call("web_fetch_exa", {"urls": [url], "maxCharacters": max_characters}, timeout)
-    results = parse_results(text)
+    results = parse_results(text, single_page=True)
     if results:
         page = results[0]
+        if not page["text"]:
+            raise WebError("unavailable", "Exa returned no content")
         return {"title": page["title"], "url": page["url"] or url, "text": page["text"]}
     if not text.strip():
         raise WebError("unavailable", "Exa returned no content")
@@ -59,9 +65,10 @@ def read_page(url, timeout=30, *, max_characters=20000):
     except ValueError as e:
         raise WebError("bad_input", str(e)) from None
     try:
-        return read_jina(url, timeout)
+        page = read_jina(url, timeout)
     except WebError as first:
         try:
-            return read_exa(url, timeout, max_characters=max_characters)
+            page = read_exa(url, timeout, max_characters=max_characters)
         except WebError as second:
             raise WebError(second.kind, f"Jina Reader: {first}; Exa: {second}") from None
+    return {**page, "text": page["text"][:max_characters]}

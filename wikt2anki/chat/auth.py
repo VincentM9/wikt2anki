@@ -14,6 +14,7 @@ import http.server
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -55,6 +56,8 @@ def load_env(path=ENV_FILE):
 
 def save_env(name, value, path=ENV_FILE):
     """Set `name` in the .env file, keeping its other lines. Only the owner can read it."""
+    if not name.isidentifier() or "\x00" in value or value.splitlines() != [value]:
+        raise ValueError("Expected one environment variable and a single-line API key.")
     try:
         with open(path, encoding="utf-8") as f:
             lines = f.read().splitlines()
@@ -67,12 +70,13 @@ def save_env(name, value, path=ENV_FILE):
             break
     else:
         lines.append(entry)
-    # Create it as owner-only from the start, so the key is never readable by others.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + "\n")
-    if os.name != "nt":
-        os.chmod(path, 0o600)  # in case the file already existed with wider permissions
+    # Stage beside the target with owner-only permissions, even on updates.
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(path))) as folder:
+        staged = os.path.join(folder, ".env")
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        os.replace(staged, path)
 
 
 def pkce_pair():

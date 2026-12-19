@@ -3,18 +3,13 @@
 import re
 from dataclasses import replace
 
+from .. import ui
 from ..cards import Cloze
 from . import tools
 
 
 def select(options, prompt):
-    for i, option in enumerate(options, 1):
-        print(f"  {i}. {option}")
-    answer = input(prompt).strip()
-    for i in range(len(options)):
-        if answer == str(i + 1):
-            return i
-    return None
+    return ui.choose(prompt, list(options))
 
 
 def add_cloze(key):
@@ -28,8 +23,12 @@ def add_cloze(key):
         if chosen is None:
             return False
         sentence = examples[chosen]
-        target = input(f"Exact text to hide [default: {key[0]}]: ").strip() or key[0]
-        spans = [Cloze(sentence, m.start(), m.end()) for m in re.finditer(re.escape(target), sentence)]
+        target = ui.ask(f"Exact text to hide [default: {key[0]}]: ", default=key[0])
+        if target is None:
+            return False
+        target = target or key[0]
+        spans = [Cloze(sentence, m.start(), m.start() + len(target))
+                 for m in re.finditer(f"(?={re.escape(target)})", sentence)]
         if not spans:
             print(f"{target!r} does not occur in this sentence.")
             return False

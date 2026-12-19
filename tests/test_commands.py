@@ -29,12 +29,31 @@ class CommandTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name)  # never the project folder
 
-    def wikt2anki(self, *args, **extra_env):
+    def wikt2anki(self, *args, text=None, **extra_env):
         """python -m wikt2anki ARGS, from a folder outside the project."""
         result = subprocess.run([sys.executable, "-m", "wikt2anki", *args],
                                 cwd=self.folder, env=env(PYTHONPATH=str(ROOT), **extra_env),
-                                capture_output=True, encoding="utf-8", timeout=120)
+                                input=text, capture_output=True, encoding="utf-8", timeout=120)
         return result.returncode, result.stdout + result.stderr
+
+    def test_only_file_commands_read_word_lists(self):
+        from unittest.mock import patch
+        from wikt2anki.chat import commands, tools
+
+        path = self.folder / "words"
+        path.write_text("\ufeff# comment\nhola\n  # another\nbuenos días\nhola\n", encoding="utf-8")
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(self.folder)
+        for command, tool in [("/add", tools.lookup_words), ("/remove", tools.remove_words)]:
+            with self.subTest(command=command), patch.object(tool, "call", return_value="") as call, \
+                    patch("builtins.print"):
+                commands.run_command(command + " es: words")
+                self.assertEqual(call.call_args.args[0]["words"], ["words"])
+                commands.run_command(command + "-file es: words")
+                self.assertEqual(call.call_args.args[0]["words"], ["hola", "buenos días"])
+                self.assertEqual(call.call_args.args[0]["lang"], "es")
+                commands.run_command(command + "-file absent")
+                self.assertEqual(call.call_count, 2)
 
     def test_every_command_and_old_name_starts(self):
         for command, usage in [("chat", "usage: run.py chat"), ("deck", "usage: run.py deck"),
@@ -51,6 +70,27 @@ class CommandTests(unittest.TestCase):
         self.assertIn("chat         chat with an AI", output)
         code, output = self.wikt2anki("nope")
         self.assertEqual(code, 2)
+
+    def test_commands_only_build_resume_and_export_without_a_provider(self):
+        data = self.folder / "data"
+        args = ("chat", "--commands-only", "--no-log")
+        code, output = self.wikt2anki(*args, WIKT2ANKI_DATA=str(data), text=(
+            "hello\n/continue\n/card es: Buenos días | Good morning\n"
+            "/card es: Buenos días | Duplicate\n/card A < B | Yes | sometimes\nquit\n"))
+        self.assertEqual(code, 0, output)
+        self.assertIn("Commands only", output)
+        self.assertIn("already exists", output)
+        self.assertIn("--resume", output)
+        code, output = self.wikt2anki(*args, "--resume", WIKT2ANKI_DATA=str(data),
+                                      text="/preview es: Buenos días\n/save cards.tsv\nquit\n")
+        self.assertEqual(code, 0, output)
+        self.assertIn("Resumed 2 word(s)", output)
+        self.assertIn("Good morning", output)
+        tsv = (self.folder / "cards.tsv").read_text(encoding="utf-8")
+        self.assertIn("A &lt; B", tsv)
+        self.assertIn("Yes | sometimes", tsv)
+        self.assertNotIn("Duplicate", tsv)
+        self.assertFalse((data / "chat-logs").exists())
 
     def test_offline_deck_uses_the_data_folder(self):
         """Build a dictionary into WIKT2ANKI_DATA, look a word up and make a deck from it."""

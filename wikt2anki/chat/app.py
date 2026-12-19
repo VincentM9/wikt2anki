@@ -8,6 +8,7 @@ Ollama, LM Studio, llama.cpp and other servers, which needs no API key.
 Usage:
     python run.py chat                        # arrow-key menus for mode, provider and model
     python run.py chat --no-menu              # plain prompts (also used when input isn't a terminal)
+    python run.py chat --commands-only        # edit and export without signing in
     python run.py chat --provider gemini
     python run.py chat --provider openai --model gpt-5
     python run.py chat --provider openrouter                 # free models, free API key
@@ -22,12 +23,14 @@ import argparse
 import os
 import sqlite3
 import sys
+from contextlib import contextmanager
 
 import requests
 
 from ..paths import DATA_DIR, DEFAULT_DB, prepare_default_db
 from .drafts import Draft
-from . import auth, history, local, tools, transcript
+from .edits import EditHistory
+from . import auth, history, local, providers, tools, transcript
 from .commands import run_command
 from .compaction import ContextBudget, ContextTooLarge, configure_threshold, load_threshold
 from .models import check_gemini_model, cloud_model_choices
@@ -56,6 +59,8 @@ def parse_args():
                    help="don't let the AI search the web or read web pages")
     p.add_argument("--no-menu", action="store_true",
                    help="skip the arrow-key menus and welcome screen")
+    p.add_argument("--commands-only", action="store_true",
+                   help="edit and export with slash commands, without an AI or API key")
     p.add_argument("--no-log", action="store_true", help="skip the local chat transcript")
     drafts = p.add_mutually_exclusive_group()
     drafts.add_argument("--resume", nargs="?", const="", metavar="ID",
@@ -65,6 +70,9 @@ def parse_args():
                    help="log in to OpenRouter in the browser instead of pasting a key "
                         "(implies --provider openrouter)")
     args = p.parse_args()
+    ai_options = (args.provider, args.model, args.base_url, args.context_window)
+    if args.commands_only and (args.login or any(value is not None for value in ai_options)):
+        p.error("--commands-only cannot be combined with AI provider, login or model options")
     if args.context_window is not None and args.context_window < 1:
         p.error("--context-window must be a positive token count")
     if args.base_url and args.provider is None:
@@ -123,6 +131,13 @@ def resolve_local(base_url, model):
     sys.exit(local.not_running(found))
 
 
+def startup_check(api, client):
+    try:
+        return check_key(api, client)
+    except RuntimeError as e:
+        sys.exit(str(e))
+
+
 def connect(args, from_dotenv):
     """Get a working client: find the key (or ask for it, or log in) and check it.
 
@@ -131,7 +146,9 @@ def connect(args, from_dotenv):
     if args.provider == "local":
         args.base_url, args.model = resolve_local(args.base_url, args.model)
         api, client, run_turn = make_client("local", None, args.base_url)
-        check_key(api, client)  # exits if the server can't be reached
+        problem = startup_check(api, client)
+        if problem is not None:
+            sys.exit(problem)
         local.check_local_model(client, args.model)
         return api, client, run_turn, "local"
 
@@ -163,7 +180,7 @@ def connect(args, from_dotenv):
             if args.provider is None:
                 provider = guess_provider(key) or ask_for_provider()
         api, client, run_turn = make_client(provider, key)
-        problem = check_key(api, client)
+        problem = startup_check(api, client)
         if problem is None:
             break
         env = PROVIDERS[provider][0]
@@ -181,8 +198,12 @@ def connect(args, from_dotenv):
     return api, client, run_turn, provider
 
 
-def chat(api, client, run_turn, provider, model, tool_list, system, window=None):
-    """Read messages until the user quits, running each through the AI and its tools."""
+def chat(api=None, client=None, run_turn=None, provider="commands", model=None, tool_list=(),
+         system="", window=None):
+    """Read commands and optional model requests until the user quits."""
+    providers.auto_continue = False
+    commands_only = run_turn is None
+    edits = EditHistory()
     messages = []
     previous_chats = history.ChatHistory(DATA_DIR)
     active_tools = [*tool_list, *previous_chats.tools]
@@ -193,12 +214,14 @@ def chat(api, client, run_turn, provider, model, tool_list, system, window=None)
                           deck_words=len(tools.cards))
 
     log_start()
-    budget = ContextBudget(client, system, active_tools, provider=provider, model=model, window=window)
-    budget.percent = load_threshold(DATA_DIR)
+    if not commands_only:
+        budget = ContextBudget(client, system, active_tools, provider=provider, model=model, window=window)
+        budget.percent = load_threshold(DATA_DIR)
     pending_context = None
     interrupted_changes = False
     changed_by_user = bool(tools.cards)
     tools.recent_saves.clear()
+    tools.last_export = None if tools.unsaved else tools.cards.copy()
     while True:
         try:
             text = input("\nyou> ").strip()
@@ -211,6 +234,9 @@ def chat(api, client, run_turn, provider, model, tool_list, system, window=None)
         if text.lower() in ("quit", "exit"):
             break
         command, _, selector = text.partition(" ")
+        if commands_only and (not text.startswith("/") or command in ("/continue", "/auto", "/autocompact")):
+            print("Commands only. Type /help for commands or restart without --commands-only to use AI.")
+            continue
         if command == "/autocompact":
             configure_threshold(budget, selector.strip(), DATA_DIR)
             continue
@@ -220,7 +246,8 @@ def chat(api, client, run_turn, provider, model, tool_list, system, window=None)
                 continue
             messages.clear()
             previous_chats.reset()
-            budget.reset_usage()
+            if not commands_only:
+                budget.reset_usage()
             pending_context = None
             interrupted_changes = False
             changed_by_user = bool(tools.cards)
@@ -233,16 +260,12 @@ def chat(api, client, run_turn, provider, model, tool_list, system, window=None)
                 log_start()
                 print("Cleared this chat's context and history. Your deck is still available.")
             continue
-        if command in ("/history", "/continue") or history.wants_latest(text):
+        if command in ("/history", "/continue"):
             try:
                 if command == "/history":
                     print(previous_chats.listing())
                     continue
-                name = selector.strip() if command == "/continue" else ""
-                resume_work = command != "/continue" and any(
-                    word in text.lower().split() for word in ("continue", "resume"))
-                excerpt = previous_chats.select(name, resume_work=resume_work)
-                previous_chats.allow_browsing = name in ("", "latest")
+                excerpt = previous_chats.select(selector.strip())
             except (OSError, ValueError) as e:
                 print(f"Couldn't read the previous chat: {e}")
                 continue
@@ -250,13 +273,28 @@ def chat(api, client, run_turn, provider, model, tool_list, system, window=None)
             print(f"Continuing from {source}.")
             pending_context = f"Previous conversation ({source}):\n{excerpt}"
             transcript.record("history_context", source=source, text=excerpt)
-            if command == "/continue":
-                text = "Summarize where we left off and identify the next step."
+            text = "Summarize where we left off and identify the next step."
         if text.startswith("/"):
             # The AI doesn't see these, so tell it about deck changes with the next message.
-            with transcript.command_output():
-                changed_by_user = run_command(text) or changed_by_user
-            transcript.record("command_done", deck_words=len(tools.cards))
+            moving = command in ("/undo", "/redo")
+            cards_before = None if moving else tools.cards.copy()
+            try:
+                with transcript.command_output():
+                    if moving:
+                        if selector:
+                            print(f"Usage: {command}")
+                        else:
+                            changed_by_user = edits.apply(command) or changed_by_user
+                    else:
+                        run_command(text, commands_only=commands_only)
+            except (Exception, KeyboardInterrupt) as e:
+                transcript.error(e)
+                print(f"Command failed: {str(e) or type(e).__name__}. Your deck is still in memory.")
+            else:
+                transcript.record("command_done", deck_words=len(tools.cards))
+            finally:
+                if not moving:
+                    changed_by_user = edits.record(cards_before) or changed_by_user
             continue
 
         cards_before = dict(tools.cards)
@@ -316,16 +354,36 @@ def chat(api, client, run_turn, provider, model, tool_list, system, window=None)
             interrupted_changes = changed_by_user = False
             tools.recent_saves.clear()
             continue
+        finally:
+            edited = edits.record(cards_before)
         # Lookups or removals that ran before the failure are kept in `cards`, but the AI
         # no longer sees them in the history, so tell it the current deck on the next turn.
-        interrupted_changes = (interrupted_changes or tools.cards != cards_before
-                               or bool(tools.recent_saves))
+        interrupted_changes = interrupted_changes or edited or bool(tools.recent_saves)
 
     if tools.unsaved:
         print(f"Note: the deck's last changes weren't saved ({len(tools.cards)} word(s) "
               "collected).")
     if tools.draft and tools.draft.revision:
-        print(f"Resume the last checkpoint with: python run.py chat --resume {tools.draft.id}")
+        mode = "--commands-only " if commands_only else ""
+        print(f"Resume the last checkpoint with: python run.py chat {mode}--resume {tools.draft.id}")
+
+
+def build_tools(no_web=False):
+    """Return (tool_list, system_prompt) for the AI chat loop."""
+    tool_list, system = tools.TOOLS, tools.SYSTEM
+    if no_web:
+        tool_list = [t for t in tools.TOOLS if t not in tools.WEB_TOOLS]
+        system = system.replace(tools.WEB_PARAGRAPH, "")
+    return tool_list, system
+
+
+def restore_draft(draft, draft_id, legacy_guid_lang=None):
+    """Restore a saved draft into tools.* state and return the number of cards restored."""
+    entries, tools.last_lang, guid_lang, tools.unsaved = draft.restore(draft_id)
+    tools.legacy_guid_lang = legacy_guid_lang or guid_lang
+    tools.cards.clear()
+    tools.cards.update(entries)
+    return len(entries)
 
 
 def start_draft(args, interactive):
@@ -347,10 +405,8 @@ def start_draft(args, interactive):
             answer = input("Resume last deck? [y/N] ").strip().lower()
             if answer not in ("y", "yes"):
                 return draft
-        entries, tools.last_lang, guid_lang, tools.unsaved = draft.restore(latest[0])
-        tools.legacy_guid_lang = args.legacy_guid_lang or guid_lang
-        tools.cards.update(entries)
-        print(f"Resumed {len(entries)} word(s).")
+        count = restore_draft(draft, latest[0], args.legacy_guid_lang)
+        print(f"Resumed {count} word(s).")
     except (EOFError, KeyboardInterrupt):
         sys.exit(0)
     except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as e:
@@ -361,6 +417,12 @@ def start_draft(args, interactive):
 def main():
     p, args = parse_args()
     prepare_default_db(args.offline or DEFAULT_DB)
+    if args.commands_only:
+        set_dictionary(p, args.offline)
+        print("Commands only. Type /help for commands or 'quit' to exit.")
+        with session(args):
+            chat()
+        return
     # Keys saved in .env work like environment variables (real ones take priority).
     from_dotenv = auth.load_env(auth.ENV_FILE)
     menus = not args.no_menu and sys.stdin.isatty() and sys.stdout.isatty()
@@ -420,11 +482,7 @@ def main():
             args.base_url, model = model
         args.model = args.model or model
         args.login = args.login or sign_in == "browser"
-    if args.offline:
-        if not os.path.exists(args.offline):
-            p.error(f"{args.offline} not found. Download a language first: "
-                    "python run.py dictionary download es")
-        tools.offline_db = args.offline
+    set_dictionary(p, args.offline)
 
     api, client, run_turn, provider = connection or connect(args, from_dotenv)
     model = args.model or PROVIDERS[provider][1]
@@ -436,10 +494,7 @@ def main():
         left = openrouter_free_requests(client)
         if left:
             note = f"{left} free requests left today"
-    tool_list, system = tools.TOOLS, tools.SYSTEM
-    if args.no_web:
-        tool_list = [t for t in tools.TOOLS if t not in tools.WEB_TOOLS]
-        system = system.replace(tools.WEB_PARAGRAPH, "")
+    tool_list, system = build_tools(args.no_web)
     if menus:
         tui.welcome(label, model, "offline" if tools.offline_db else "online", note)
     else:
@@ -447,13 +502,28 @@ def main():
               "Type /help for commands or 'quit' to exit.")
         if note:
             print(f"({note})")
-    tools.draft = start_draft(args, sys.stdin.isatty() and sys.stdout.isatty())
+    with session(args, client):
+        chat(api, client, run_turn, provider, model, tool_list, system, args.context_window)
+
+
+def set_dictionary(parser, path):
+    if path and not os.path.exists(path):
+        parser.error(f"{path} not found. Download a language first: "
+                     "python run.py dictionary download es")
+    tools.offline_db = path
+
+
+@contextmanager
+def session(args, client=None, *, interactive=None):
+    """Share draft and transcript handling between command-only and AI sessions."""
+    is_interactive = (sys.stdin.isatty() and sys.stdout.isatty()) if interactive is None else interactive
+    tools.draft = start_draft(args, is_interactive)
     try:
         keys = [os.environ.get(env) for env, _ in PROVIDERS.values() if env]
         keys.append(getattr(client, "api_key", None))
         with transcript.session(DATA_DIR, not args.no_log, keys):
             try:
-                chat(api, client, run_turn, provider, model, tool_list, system, args.context_window)
+                yield
             except Exception as e:
                 transcript.error(e)
                 raise
@@ -461,6 +531,7 @@ def main():
                 transcript.record("session_end", deck_words=len(tools.cards), unsaved=tools.unsaved)
     finally:
         tools.draft = None
+        tools.last_export = None
 
 
 if __name__ == "__main__":
