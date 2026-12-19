@@ -97,6 +97,21 @@ class RunPyTests(unittest.TestCase):
     def test_venv_works_is_false_when_missing(self):
         self.assertFalse(run.venv_works())
 
+    def test_requires_python_3_11_or_newer(self):
+        import runpy
+        cases = [((3, 9, 18), False), ((3, 10, 12), False), ((3, 10, 99), False),
+                 ((3, 11, 0), True), ((3, 13, 1), True)]
+        for version, allowed in cases:
+            with self.subTest(version=version), \
+                    patch("sys.version_info", (*version, "final", 0)):
+                if allowed:
+                    runpy.run_path(run.__file__)  # Not __main__, so it only defines things.
+                else:
+                    with self.assertRaises(SystemExit) as stop:
+                        runpy.run_path(run.__file__)
+                    self.assertEqual(str(stop.exception),
+                                     "Python 3.11 or newer is required (this is %d.%d)." % version[:2])
+
 
 if __name__ == "__main__":
     unittest.main()

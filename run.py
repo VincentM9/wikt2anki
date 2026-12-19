@@ -19,8 +19,8 @@ import signal
 import subprocess
 import sys
 
-if sys.version_info < (3, 10):
-    sys.exit("Python 3.10 or newer is required (this is %d.%d)." % sys.version_info[:2])
+if sys.version_info < (3, 11):
+    sys.exit("Python 3.11 or newer is required (this is %d.%d)." % sys.version_info[:2])
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 VENV = os.path.join(HERE, ".venv")

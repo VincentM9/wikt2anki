@@ -6,7 +6,7 @@ Each card has the word on the front. On the back are its definitions, grouped by
 
 ## Setup
 
-Use Python 3.10 or newer for the full installation, including chat mode.
+Use Python 3.11 or newer for the full installation, including chat mode. Ubuntu 22.04 ships Python 3.10, so install a newer one first (for example from the deadsnakes PPA) and run `python3.11 run.py ...`.
 
 The easiest way is `run.py`, which works on Linux, macOS and Windows. The first time you use it, it creates a virtual environment in `.venv` and installs everything. After that it runs whatever you ask with that environment, so you never have to activate it:
 

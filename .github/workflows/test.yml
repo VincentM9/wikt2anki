@@ -13,7 +13,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.10", "3.13"]
+        python: ["3.11", "3.13"]
     defaults:
       run:
         shell: bash  # Git Bash on Windows, so every step is the same on all systems
