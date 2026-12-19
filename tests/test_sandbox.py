@@ -532,6 +532,33 @@ class PlatformSetupTests(unittest.TestCase):
                 self.assertTrue(block.endswith("\x00\x00"))
                 self.assertEqual(block.count("\x00"), len(out) + 1)
 
+    def test_windows_runs_base_interpreter_not_venv_stub(self):
+        # The venv stub printed "Unable to create process" inside the AppContainer.
+        venv = r"C:\proj\.venv\Scripts\python.exe"
+        base = r"C:\Python311\python.exe"
+        cases = [
+            ([venv, "-I", "-c", "import pypdf"], venv, base, True),
+            ([venv], venv, base, True),
+            ([base, "-I"], base, base, False),  # not in a venv
+            ([r"C:\tools\other.exe", "-x"], venv, base, False),
+            ([venv, "-I"], venv, "", False),  # no base known
+            ([], venv, base, False),
+        ]
+        for argv, exe, base_exe, rewritten in cases:
+            with self.subTest(argv=argv, base=base_exe):
+                env = {"PATH": "x"}
+                out_argv, out_env = sandbox.windows_direct_argv(
+                    argv, env, executable=exe, base_executable=base_exe
+                )
+                self.assertEqual(out_argv[1:], argv[1:])
+                self.assertEqual(env, {"PATH": "x"})
+                if rewritten:
+                    self.assertEqual(out_argv[0], base_exe)
+                    self.assertEqual(out_env["__PYVENV_LAUNCHER__"], exe)
+                else:
+                    self.assertEqual(out_argv, list(argv))
+                    self.assertNotIn("__PYVENV_LAUNCHER__", out_env)
+
     def test_seatbelt_profile_allows_dyld_shared_cache(self):
         # Python aborted with SIGABRT under Seatbelt on macOS 13+ runners.
         profile = sandbox.build_seatbelt_profile(

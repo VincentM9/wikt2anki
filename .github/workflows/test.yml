@@ -60,7 +60,10 @@ jobs:
 
       - name: Show macOS sandbox denials
         if: failure() && runner.os == 'macOS'
-        run: log show --last 5m --style compact --predicate 'sender == "Sandbox" OR eventMessage CONTAINS "deny("' | tail -n 80
+        run: |
+          log show --last 10m --style compact --predicate 'eventMessage CONTAINS "Sandbox:" AND (eventMessage CONTAINS "python" OR eventMessage CONTAINS "sandbox-exec")' | head -n 60 || true
+          for f in $(ls -t ~/Library/Logs/DiagnosticReports/*python* ~/Library/Logs/DiagnosticReports/*Python* 2>/dev/null | head -n 1); do echo "== $f"; head -c 6000 "$f"; echo; done
+          python run.py -c "import subprocess, sys; from wikt2anki.web import sandbox; inner = [sys.executable, '-I', '-c', 'print(1)']; p = subprocess.run(sandbox.build_seatbelt_argv(inner, sandbox.build_seatbelt_profile(inner)), capture_output=True, text=True); print('print(1):', p.returncode, p.stdout, p.stderr[-3000:])"
 
       - name: Unit tests
         run: python run.py -m unittest discover tests -v

@@ -87,6 +87,7 @@ _MACOS_SYS_RO_SUBPATHS = (
     "/System/Cryptexes",
 )
 _MACOS_SYS_RO_LITERALS = (
+    "/",  # the root directory listing only; realpath() and dyld walk it
     "/dev/null",
     "/dev/urandom",
     "/dev/random",
@@ -297,6 +298,7 @@ def build_seatbelt_profile(
         "(deny default)",
         "(allow process-fork)",
         "(allow signal (target self))",
+        "(allow process-info* (target self))",
         "(allow sysctl-read)",
         "(allow file-read-metadata)",
     ]
@@ -399,6 +401,35 @@ def windows_child_env(env: dict[str, str], source: dict[str, str] | None = None)
         if key not in present and key in upper:
             out[key] = upper[key]
     return out
+
+
+def windows_direct_argv(
+    argv: Sequence[str],
+    env: dict[str, str],
+    *,
+    executable: str | None = None,
+    base_executable: str | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    """Start the real interpreter instead of the venv's python.exe stub.
+
+    The stub re-launches the base python.exe as a second process, which fails
+    inside the AppContainer and its one-process Job limit. The base interpreter
+    still uses the venv when ``__PYVENV_LAUNCHER__`` names the venv's python.exe,
+    which is what the stub itself does.
+    """
+    executable = sys.executable if executable is None else executable
+    base = getattr(sys, "_base_executable", "") if base_executable is None else base_executable
+    out_argv = [str(a) for a in argv]
+    out_env = dict(env)
+    if (
+        out_argv
+        and base
+        and os.path.normcase(os.path.abspath(out_argv[0])) == os.path.normcase(os.path.abspath(executable))
+        and os.path.normcase(os.path.abspath(base)) != os.path.normcase(os.path.abspath(executable))
+    ):
+        out_argv[0] = base
+        out_env["__PYVENV_LAUNCHER__"] = executable
+    return out_argv, out_env
 
 
 def _windows_env_block(env: dict[str, str]) -> str:
@@ -551,6 +582,7 @@ def _run_windows(
     import ctypes
     from ctypes import wintypes
 
+    argv, env = windows_direct_argv(argv, env)
     sid_str = _ensure_windows_appcontainer_sid()
     _ensure_windows_acls(sid_str, read_paths, write_paths)
 
